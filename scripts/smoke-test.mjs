@@ -2,6 +2,7 @@
 // 앱이 이미 실행 중이라고 가정하고:
 //  1) 최초 준비(yt-dlp·ffmpeg·deno 자동 설치)가 끝나는지
 //  2) 로컬 테스트 영상으로 음원(MP3)·영상(MP4) 변환이 실제로 되는지
+//  3) 유튜브 최고 화질처럼 VP9·Opus 인 영상도 H.264·AAC MP4 로 바뀌는지
 // 를 확인한다. 실패하면 종료 코드 1.
 //
 // 사용법: node scripts/smoke-test.mjs [포트=3000]
@@ -32,11 +33,14 @@ function fail(msg) {
 }
 
 // 테스트 영상을 제공할 로컬 서버
+// (경로가 .webm 으로 끝나면 VP9·Opus 영상, 그 밖에는 H.264·AAC 영상)
 function serveFixture() {
-  const file = path.join(ROOT, "test", "fixtures", "sample.mp4");
+  const dir = path.join(ROOT, "test", "fixtures");
   const srv = http.createServer((req, res) => {
-    const data = fs.readFileSync(file);
-    res.writeHead(200, { "Content-Type": "video/mp4", "Content-Length": data.length });
+    const webm = req.url.endsWith(".webm");
+    const data = fs.readFileSync(path.join(dir, webm ? "sample-vp9.webm" : "sample.mp4"));
+    const type = webm ? "video/webm" : "video/mp4";
+    res.writeHead(200, { "Content-Type": type, "Content-Length": data.length });
     res.end(data);
   });
   return new Promise((resolve) => srv.listen(0, "127.0.0.1", () => resolve(srv)));
@@ -117,9 +121,22 @@ console.log(`✓ 음원 변환 OK (${mp3.length} bytes)`);
 if (mp3Name !== `${KO_TITLE}.mp3`) fail(`파일 이름에 한글 제목이 남지 않았습니다: "${mp3Name}"`);
 console.log(`✓ 한글 파일 이름 OK (${mp3Name})`);
 
+// MP4 안의 코덱 표시(avc1 = H.264, mp4a = AAC)로 호환 형식인지 확인
+function checkCompatibleMp4(buf, label) {
+  if (buf.slice(4, 8).toString() !== "ftyp") fail(`${label}: MP4 가 올바르지 않습니다`);
+  if (!buf.includes("avc1")) fail(`${label}: 영상이 H.264 가 아닙니다`);
+  if (!buf.includes("mp4a")) fail(`${label}: 소리가 AAC 가 아닙니다`);
+}
+
 const { data: mp4 } = await runJob(url, "video");
-if (mp4.slice(4, 8).toString() !== "ftyp") fail("MP4 가 올바르지 않습니다");
-console.log(`✓ 영상 저장 OK (${mp4.length} bytes)`);
+checkCompatibleMp4(mp4, "영상");
+console.log(`✓ 영상 저장 OK (${mp4.length} bytes, H.264·AAC)`);
+
+const webmUrl = `http://127.0.0.1:${srv.address().port}/${encodeURIComponent(KO_TITLE)}.webm`;
+const { data: conv, name: convName } = await runJob(webmUrl, "video");
+checkCompatibleMp4(conv, "VP9 영상 변환");
+if (convName !== `${KO_TITLE}.mp4`) fail(`변환된 파일 이름이 올바르지 않습니다: "${convName}"`);
+console.log(`✓ VP9·Opus → H.264·AAC 변환 OK (${convName}, ${conv.length} bytes)`);
 
 srv.close();
 console.log("✓ 스모크 테스트 통과");

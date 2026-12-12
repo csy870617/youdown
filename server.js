@@ -298,12 +298,23 @@ app.post("/api/jobs", (req, res) => {
       cleanupLater(job);
       return;
     }
-    job.fileName = files[0];
-    job.filePath = path.join(outDir, files[0]);
-    job.percent = 100;
-    job.status = "done";
-    job.stage = "완료";
-    emit(job);
+    const finish = (file) => {
+      job.fileName = path.basename(file);
+      job.filePath = file;
+      job.percent = 100;
+      job.status = "done";
+      job.stage = "완료";
+      emit(job);
+    };
+    const downloaded = path.join(outDir, files[0]);
+    if (type !== "video" || !HAS_FFMPEG) return finish(downloaded);
+    // H.264 + AAC MP4 가 아니면 변환해 어느 프로그램에서나 열리게 한다
+    ensureCompatibleVideo(job, downloaded)
+      .then(finish)
+      .catch((e) => {
+        console.warn("[경고] 호환 형식 변환 실패, 원본을 그대로 제공:", e.message || e);
+        if (job.status !== "error") finish(downloaded);
+      });
   });
 
   res.json({ jobId });
@@ -377,11 +388,17 @@ function buildYtArgs({ url, type, quality, outDir }) {
 
   if (type === "audio") {
     if (HAS_FFMPEG) {
-      base.push("-x", "--audio-format", "mp3", "--audio-quality", "0");
+      // 고정 비트레이트(CBR) MP3: 가변(VBR)보다 길이 표시·탐색이 정확해
+      // ProPresenter 같은 방송·예배 프로그램과 오래된 기기에서도 문제가 적다
+      base.push("-x", "--audio-format", "mp3", "--audio-quality", "192K");
     } else {
       base.push("-f", "bestaudio/best");
     }
   } else {
+    // 가장 널리 호환되는 H.264 영상 + AAC 소리를 우선 고른다
+    // (yt-dlp 의 '-t mp4' 와 같은 정렬). 유튜브 기본 최고 화질은 AV1·VP9 + Opus 라
+    // MP4 로 합쳐도 ProPresenter·PowerPoint·구형 기기에서 재생이 안 되는 일이 많다.
+    base.push("-S", "vcodec:h264,lang,quality,res,fps,hdr:12,acodec:aac");
     let selector;
     if (quality === "best") {
       selector = HAS_FFMPEG ? "bv*+ba/b" : "b[ext=mp4]/b";
@@ -397,6 +414,108 @@ function buildYtArgs({ url, type, quality, outDir }) {
 
   base.push(url);
   return base;
+}
+
+// ---------------------------------------------------------------------------
+// 호환 형식(H.264 + AAC, MP4) 보장
+// ---------------------------------------------------------------------------
+function ffTool(name) {
+  const exe = process.platform === "win32" ? name + ".exe" : name;
+  if (FFMPEG_DIR) {
+    const p = path.join(FFMPEG_DIR, exe);
+    if (fs.existsSync(p)) return p;
+  }
+  return exe; // 시스템 PATH
+}
+
+function runTool(cmd, args, { onLine, onSpawn } = {}) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(cmd, args, { env: YT_ENV, windowsHide: true });
+    if (onSpawn) onSpawn(child);
+    let out = "";
+    let err = "";
+    if (onLine) attachLineReader(child.stdout, onLine);
+    else child.stdout.on("data", (d) => (out += d));
+    child.stderr.on("data", (d) => {
+      err += d;
+      if (err.length > 20000) err = err.slice(-10000);
+    });
+    child.on("error", reject);
+    child.on("close", (code) =>
+      code === 0
+        ? resolve(out)
+        : reject(new Error(err.trim().split("\n").pop() || `exit ${code}`))
+    );
+  });
+}
+
+async function probeMedia(file) {
+  const out = await runTool(ffTool("ffprobe"), [
+    "-v", "error",
+    "-show_entries", "stream=codec_type,codec_name,pix_fmt:format=duration",
+    "-of", "json",
+    file,
+  ]);
+  const j = JSON.parse(out);
+  const streams = j.streams || [];
+  return {
+    video: streams.find((s) => s.codec_type === "video") || null,
+    audio: streams.find((s) => s.codec_type === "audio") || null,
+    duration: parseFloat(j.format?.duration) || 0,
+  };
+}
+
+// 이미 호환되면 그대로, 아니면 필요한 트랙만 다시 인코딩해 새 MP4 경로를 돌려준다
+async function ensureCompatibleVideo(job, file) {
+  const info = await probeMedia(file);
+  const v = info.video;
+  const a = info.audio;
+  const videoOk =
+    !v || (v.codec_name === "h264" && /^yuvj?420p$/.test(v.pix_fmt || ""));
+  const audioOk = !a || a.codec_name === "aac";
+  const isMp4 = path.extname(file).toLowerCase() === ".mp4";
+  if (videoOk && audioOk && isMp4) return file;
+
+  const base = file.slice(0, -path.extname(file).length);
+  const tmp = base + ".youdown-convert.mp4";
+  const target = base + ".mp4";
+  const args = ["-y", "-hide_banner", "-nostats", "-progress", "pipe:1", "-i", file];
+  args.push("-map", "0:v:0?", "-map", "0:a:0?");
+  if (videoOk) args.push("-c:v", "copy");
+  else
+    args.push(
+      "-c:v", "libx264", "-preset", "veryfast", "-crf", "20",
+      "-pix_fmt", "yuv420p", "-profile:v", "high"
+    );
+  if (audioOk) args.push("-c:a", "copy");
+  else args.push("-c:a", "aac", "-b:a", "192k");
+  args.push("-movflags", "+faststart", tmp);
+
+  job.stage = "호환되는 형식(H.264)으로 변환 중";
+  job.percent = 0;
+  emit(job);
+  try {
+    await runTool(ffTool("ffmpeg"), args, {
+      // 앱 종료 시 함께 정리되도록 현재 작업 프로세스로 등록
+      onSpawn: (child) => (job.child = child),
+      onLine: (line) => {
+        const m = line.match(/^out_time_(?:us|ms)=(\d+)/);
+        if (m && info.duration > 0) {
+          const pct = Math.min(99, (parseInt(m[1], 10) / 1e6 / info.duration) * 100);
+          if (pct - job.percent >= 1) {
+            job.percent = pct;
+            emit(job);
+          }
+        }
+      },
+    });
+  } catch (e) {
+    fs.rmSync(tmp, { force: true });
+    throw e;
+  }
+  fs.rmSync(file, { force: true });
+  fs.renameSync(tmp, target);
+  return target;
 }
 
 function attachLineReader(stream, onLine) {
