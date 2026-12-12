@@ -117,9 +117,15 @@ jobs:
           for i in $(seq 1 120); do
             v=$(curl -sf http://127.0.0.1:3000/api/health | python3 -c "import sys,json;print(json.load(sys.stdin)['version'])" 2>/dev/null || true)
             [ "$v" = "$LATEST" ] && { echo "updated to $v after ~${i}s"; break; }
+            # 진행 상황 기록 (실패 원인 파악용)
+            [ $((i % 15)) = 0 ] && { curl -s http://127.0.0.1:3000/api/health | python3 -c "import sys,json;print(json.load(sys.stdin).get('update'))" 2>/dev/null || echo "(no response)"; }
             sleep 1
           done
-          [ "$v" = "$LATEST" ]
+          if [ "$v" != "$LATEST" ]; then
+            ps -axo pid,etime,command | grep -i '[y]oudown\|[d]itto' || true
+            ls -la "$(dirname "$APP")/.youdown-update" "$TMPDIR"/youdown-update* 2>&1 || true
+            exit 1
+          fi
           plutil -extract CFBundleShortVersionString raw "$APP/Contents/Info.plist" | grep -qx "$LATEST"
           [ ! -e "$(dirname "$APP")/.youdown-update" ]   # 임시·이전 버전 정리됨
           sleep 3; n=$(ps -axo command | grep -c '[y]oudown-bin'); echo "processes: $n"; [ "$n" = "1" ]
