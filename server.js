@@ -643,8 +643,21 @@ async function applyUpdate() {
     updateState.percent = null;
     // 화면이 '적용 중'을 한 번 받아 갈 시간을 준 뒤 교체·재시작
     await new Promise((r) => setTimeout(r, 1500));
-    await new Promise((r) => (httpServer ? httpServer.close(() => r()) : r()));
+    // 열린 브라우저 탭의 연결(keep-alive·진행률 스트림)이 남아 있으면 close() 가
+    // 끝나지 않아 업데이트가 멈출 수 있다 → 잠깐 기다린 뒤 남은 연결을 끊는다
+    const srv = httpServer;
     httpServer = null;
+    if (srv) {
+      await new Promise((r) => {
+        const done = setTimeout(r, 3000);
+        srv.close(() => {
+          clearTimeout(done);
+          r();
+        });
+        srv.closeIdleConnections?.();
+        setTimeout(() => srv.closeAllConnections?.(), 1000);
+      });
+    }
     try {
       fs.rmSync(INSTANCE_FILE, { force: true });
     } catch {
