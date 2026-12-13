@@ -395,14 +395,19 @@ function buildYtArgs({ url, type, quality, outDir }) {
       base.push("-f", "bestaudio/best");
     }
   } else {
-    // 가장 널리 호환되는 H.264 영상 + AAC 소리를 우선 고른다
-    // (yt-dlp 의 '-t mp4' 와 같은 정렬). 유튜브 기본 최고 화질은 AV1·VP9 + Opus 라
-    // MP4 로 합쳐도 ProPresenter·PowerPoint·구형 기기에서 재생이 안 되는 일이 많다.
-    base.push("-S", "vcodec:h264,lang,quality,res,fps,hdr:12,acodec:aac");
+    // 결과는 항상 가장 널리 호환되는 H.264 영상 + AAC 소리의 MP4 (아래 ensureCompatibleVideo).
+    // 유튜브는 H.264 를 대개 1080p 까지만 주고, 그보다 높은 화질은 AV1·VP9 뿐이다.
+    //  - 최고 화질: 4K(2160p)까지 가장 높은 해상도를 받고, H.264 가 아니면 변환
+    //    (같은 해상도면 H.264 를 골라 변환을 피한다. HDR 은 변환 시 색이 바래므로 SDR 우선)
+    //  - 해상도 지정: H.264 를 먼저 골라 변환 없이 바로 끝나게 (yt-dlp '-t mp4' 와 같은 정렬)
     let selector;
     if (quality === "best") {
-      selector = HAS_FFMPEG ? "bv*+ba/b" : "b[ext=mp4]/b";
+      base.push("-S", "lang,hdr:sdr,res:2160,fps,vcodec:h264,quality,acodec:aac");
+      selector = HAS_FFMPEG
+        ? "bv*[height<=2160]+ba/b[height<=2160]/b"
+        : "b[ext=mp4]/b";
     } else {
+      base.push("-S", "vcodec:h264,lang,quality,res,fps,hdr:12,acodec:aac");
       const h = parseInt(quality, 10);
       selector = HAS_FFMPEG
         ? `bv*[height<=${h}]+ba/b[height<=${h}]/b`
@@ -452,7 +457,7 @@ function runTool(cmd, args, { onLine, onSpawn } = {}) {
 async function probeMedia(file) {
   const out = await runTool(ffTool("ffprobe"), [
     "-v", "error",
-    "-show_entries", "stream=codec_type,codec_name,pix_fmt:format=duration",
+    "-show_entries", "stream=codec_type,codec_name,pix_fmt,height:format=duration",
     "-of", "json",
     file,
   ]);
@@ -463,6 +468,21 @@ async function probeMedia(file) {
     audio: streams.find((s) => s.codec_type === "audio") || null,
     duration: parseFloat(j.format?.duration) || 0,
   };
+}
+
+// H.264 인코더 후보 (앞에서부터 시도). 하드웨어 인코더는 화질 지정 방식이 제각각이라
+// 해상도에 맞는 넉넉한 비트레이트를 준다.
+function videoEncoderCandidates(height) {
+  const mbps = height > 1440 ? 40 : height > 1080 ? 24 : height > 720 ? 12 : 6;
+  const rate = ["-b:v", `${mbps}M`, "-maxrate", `${Math.round(mbps * 1.5)}M`, "-bufsize", `${mbps * 2}M`];
+  const common = ["-pix_fmt", "yuv420p", "-profile:v", "high"];
+  const hw = [];
+  if (process.platform === "darwin") hw.push("h264_videotoolbox");
+  else if (process.platform === "win32") hw.push("h264_nvenc", "h264_qsv", "h264_amf");
+  return [
+    ...hw.map((name) => ["-c:v", name, ...rate, ...common]),
+    ["-c:v", "libx264", "-preset", "veryfast", "-crf", "20", ...common],
+  ];
 }
 
 // 이미 호환되면 그대로, 아니면 필요한 트랙만 다시 인코딩해 새 MP4 경로를 돌려준다
@@ -479,40 +499,48 @@ async function ensureCompatibleVideo(job, file) {
   const base = file.slice(0, -path.extname(file).length);
   const tmp = base + ".youdown-convert.mp4";
   const target = base + ".mp4";
-  const args = ["-y", "-hide_banner", "-nostats", "-progress", "pipe:1", "-i", file];
-  args.push("-map", "0:v:0?", "-map", "0:a:0?");
-  if (videoOk) args.push("-c:v", "copy");
-  else
-    args.push(
-      "-c:v", "libx264", "-preset", "veryfast", "-crf", "20",
-      "-pix_fmt", "yuv420p", "-profile:v", "high"
-    );
-  if (audioOk) args.push("-c:a", "copy");
-  else args.push("-c:a", "aac", "-b:a", "192k");
-  args.push("-movflags", "+faststart", tmp);
 
-  job.stage = "호환되는 형식(H.264)으로 변환 중";
-  job.percent = 0;
-  emit(job);
-  try {
-    await runTool(ffTool("ffmpeg"), args, {
-      // 앱 종료 시 함께 정리되도록 현재 작업 프로세스로 등록
-      onSpawn: (child) => (job.child = child),
-      onLine: (line) => {
-        const m = line.match(/^out_time_(?:us|ms)=(\d+)/);
-        if (m && info.duration > 0) {
-          const pct = Math.min(99, (parseInt(m[1], 10) / 1e6 / info.duration) * 100);
-          if (pct - job.percent >= 1) {
-            job.percent = pct;
-            emit(job);
+  // 영상 인코더 후보: 컴퓨터의 하드웨어 인코더(4K 도 빠름) → 안 되면 소프트웨어(libx264)
+  const encoders = videoOk ? [["-c:v", "copy"]] : videoEncoderCandidates(v.height || 1080);
+  const audioArgs = audioOk ? ["-c:a", "copy"] : ["-c:a", "aac", "-b:a", "192k"];
+
+  const h = v?.height || 0;
+  job.stage =
+    !videoOk && h > 1080
+      ? `${h >= 2160 ? "4K" : h + "p"} 영상을 H.264 로 변환 중 (몇 분 걸릴 수 있어요)`
+      : "호환되는 형식(H.264)으로 변환 중";
+  let lastErr = null;
+  for (const enc of encoders) {
+    const args = ["-y", "-hide_banner", "-nostats", "-progress", "pipe:1", "-i", file,
+      "-map", "0:v:0?", "-map", "0:a:0?", ...enc, ...audioArgs,
+      "-movflags", "+faststart", tmp];
+    job.percent = 0;
+    emit(job);
+    try {
+      await runTool(ffTool("ffmpeg"), args, {
+        // 앱 종료 시 함께 정리되도록 현재 작업 프로세스로 등록
+        onSpawn: (child) => (job.child = child),
+        onLine: (line) => {
+          const m = line.match(/^out_time_(?:us|ms)=(\d+)/);
+          if (m && info.duration > 0) {
+            const pct = Math.min(99, (parseInt(m[1], 10) / 1e6 / info.duration) * 100);
+            if (pct - job.percent >= 1) {
+              job.percent = pct;
+              emit(job);
+            }
           }
-        }
-      },
-    });
-  } catch (e) {
-    fs.rmSync(tmp, { force: true });
-    throw e;
+        },
+      });
+      lastErr = null;
+      break;
+    } catch (e) {
+      lastErr = e;
+      fs.rmSync(tmp, { force: true });
+      if (enc[1] !== "libx264" && enc[1] !== "copy")
+        console.log(`  · ${enc[1]} 사용 불가 → 다음 방법으로 변환: ${e.message}`);
+    }
   }
+  if (lastErr) throw lastErr;
   fs.rmSync(file, { force: true });
   fs.renameSync(tmp, target);
   return target;
