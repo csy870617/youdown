@@ -1,6 +1,6 @@
 # youdown 배포용 이미지
 # Render / Railway / Fly.io / Google Cloud Run 등 컨테이너 호스팅에서 사용
-FROM node:20-slim
+FROM node:22-slim
 
 # 시스템 의존성:
 #  - ffmpeg   : 영상 병합 · MP3 변환

@@ -60,7 +60,7 @@
           </div>
           <button id="fetch-btn" type="submit" class="btn btn-ghost">불러오기</button>
         </form>
-        <p id="input-error" class="error hidden"></p>
+        <p id="input-error" class="error hidden" role="alert"></p>
       </section>
 
       <section id="preview" class="panel preview hidden">
@@ -120,7 +120,10 @@
           <span id="percent" class="progress-percent">0%</span>
         </div>
         <div class="bar"><div id="bar-fill" class="bar-fill"></div></div>
-        <p id="progress-note" class="progress-note"></p>
+        <div class="progress-foot">
+          <p id="progress-note" class="progress-note"></p>
+          <button id="progress-action" type="button" class="status-action">취소</button>
+        </div>
       </section>
 
       <footer class="foot">

@@ -7,7 +7,19 @@ import os from "node:os";
 import net from "node:net";
 import http from "node:http";
 import { fileURLToPath } from "node:url";
-import { ensureTools, APP_DIR } from "./src/tools.js";
+import { ensureTools, refreshYtDlp, APP_DIR } from "./src/tools.js";
+import { attachLineReader, killAll, killTree, spawnTool } from "./src/proc.js";
+import { ensureCompatible } from "./src/convert.js";
+import {
+  AUDIO_ARGS,
+  QUALITIES,
+  maxResolution,
+  maybeOutdated,
+  parseProgress,
+  parseYtError,
+  unsupportedReason,
+  videoFormatArgs,
+} from "./src/ytdlp.js";
 import { openBrowser } from "./src/open.js";
 import { registerLaunchLink } from "./src/launchlink.js";
 import {
@@ -26,15 +38,11 @@ const ROOT_DIR =
     : path.dirname(fileURLToPath(import.meta.url));
 const app = express();
 
-app.use(express.json());
-app.use(express.static(path.join(ROOT_DIR, "public")));
-
 // ---------------------------------------------------------------------------
 // 도구/환경 상태 (최초 실행 시 자동 준비)
 // ---------------------------------------------------------------------------
 let YTDLP = null;
 let FFMPEG_DIR = null; // 다운로드한 ffmpeg 디렉터리 (시스템 PATH 사용 시 null)
-let HAS_FFMPEG = false;
 let DENO_BIN = null;
 let COMMON_ARGS = [];
 let YT_ENV = { ...process.env };
@@ -60,6 +68,20 @@ const VERSION = process.env.YOUDOWN_FAKE_VERSION || readVersion();
 const IS_DESKTOP = !!process.pkg || process.env.YOUDOWN_DESKTOP === "1";
 // macOS 가 다운로드 폴더에서 격리(App Translocation) 실행 중인지
 const TRANSLOCATED = process.execPath.includes("/AppTranslocation/");
+
+// 데스크톱 앱은 내 브라우저의 youdown 화면만 쓸 수 있게 한다. 다른 웹사이트가
+// 몰래 요청을 보내거나(Origin), 자기 주소를 127.0.0.1 로 돌려(Host) 접근하는 것을 막는다.
+if (IS_DESKTOP) {
+  const LOCAL = /^(127\.0\.0\.1|localhost)(:\d+)?$/;
+  app.use((req, res, next) => {
+    const { host, origin } = req.headers;
+    if (LOCAL.test(host || "") && (!origin || origin === `http://${host}`)) return next();
+    res.status(403).json({ error: "허용되지 않은 접근입니다." });
+  });
+}
+app.disable("x-powered-by");
+app.use(express.json());
+app.use(express.static(path.join(ROOT_DIR, "public")));
 
 const DOWNLOAD_ROOT = path.join(os.tmpdir(), "youdown-files");
 fs.mkdirSync(DOWNLOAD_ROOT, { recursive: true });
@@ -92,6 +114,8 @@ function rebuildCommonArgs() {
   if (COOKIES_FILE) args.push("--cookies", COOKIES_FILE);
   // 멈춘 연결을 일정 시간 후 끊어 무한 대기를 방지
   args.push("--socket-timeout", "30", "--retries", "5", "--fragment-retries", "5");
+  // 조각으로 나뉜 영상은 동시에 4개씩 받아 더 빠르게
+  args.push("--concurrent-fragments", "4");
   COMMON_ARGS = args;
 
   YT_ENV = { ...process.env };
@@ -123,14 +147,13 @@ async function initTools() {
     });
     YTDLP = t.ytdlp;
     FFMPEG_DIR = t.ffmpegDir;
-    HAS_FFMPEG = t.hasFfmpeg;
     DENO_BIN = t.deno;
     rebuildCommonArgs();
     toolsReady = true;
     bootStatus = "준비 완료";
     bootPercent = null;
     console.log(
-      `\n  준비 완료 · ffmpeg: ${HAS_FFMPEG ? "OK" : "없음"} | JS런타임(deno): ${DENO_BIN ? "OK" : "없음"} | 쿠키: ${COOKIES_FILE ? "OK" : "없음"}\n`
+      `\n  준비 완료 · ffmpeg: OK | JS런타임(deno): ${DENO_BIN ? "OK" : "없음"} | 쿠키: ${COOKIES_FILE ? "OK" : "없음"}\n`
     );
   } catch (e) {
     bootError = e.message || "구성요소 준비에 실패했습니다.";
@@ -139,6 +162,20 @@ async function initTools() {
     console.error("[오류] 도구 준비 실패:", bootError);
   } finally {
     booting = false;
+  }
+  // 유튜브가 바뀌어도 계속 받아지도록 yt-dlp 를 최신으로 (준비를 기다리게 하지 않고 뒤에서)
+  if (toolsReady) updateYtDlp();
+}
+
+// yt-dlp 를 최신으로 바꾼다. 실제로 바뀌었으면 true
+async function updateYtDlp() {
+  try {
+    const bin = await refreshYtDlp(YTDLP);
+    if (bin) YTDLP = bin;
+    return !!bin;
+  } catch (e) {
+    console.log("  · yt-dlp 업데이트 건너뜀: " + (e.message || e));
+    return false;
   }
 }
 
@@ -169,58 +206,108 @@ function looksLikeUrl(u) {
 // ---------------------------------------------------------------------------
 // 영상 정보 조회
 // ---------------------------------------------------------------------------
-app.post("/api/info", (req, res) => {
+// 방금 조회한 정보를 다운로드에 그대로 써서 유튜브에 같은 것을 두 번 묻지 않는다
+// (더 빨리 시작하고, 요청이 줄어 봇 차단도 덜 받는다)
+const infoCache = new Map(); // url → { json, at }
+const INFO_MAX_AGE = 30 * 60 * 1000;
+
+function rememberInfo(url, json) {
+  infoCache.delete(url);
+  infoCache.set(url, { json, at: Date.now() });
+  if (infoCache.size > 5) infoCache.delete(infoCache.keys().next().value);
+}
+function recallInfo(url) {
+  const hit = infoCache.get(url);
+  return hit && Date.now() - hit.at < INFO_MAX_AGE ? hit.json : null;
+}
+
+const INFO_TIMEOUT = 60_000;
+
+// yt-dlp -J 실행 → { code, out, err, timedOut }
+function fetchInfo(url, onSpawn) {
+  return new Promise((resolve) => {
+    const child = spawnTool(
+      YTDLP,
+      [
+        ...COMMON_ARGS,
+        "-J",
+        "--no-playlist",
+        // 재생목록·채널 주소면 전체를 훑느라 멈추지 않고 바로 알아챌 수 있게
+        "--flat-playlist",
+        "-I", "1",
+        "--no-warnings",
+        url,
+      ],
+      YT_ENV
+    );
+    onSpawn(child);
+    let out = "";
+    let err = "";
+    let timedOut = false;
+    child.stdout.setEncoding("utf8").on("data", (d) => (out += d));
+    child.stderr.setEncoding("utf8").on("data", (d) => (err += d));
+    const timer = setTimeout(() => {
+      timedOut = true;
+      killTree(child);
+    }, INFO_TIMEOUT);
+    const done = (code) => {
+      clearTimeout(timer);
+      resolve({ code, out, err, timedOut });
+    };
+    child.on("error", () => done(-1));
+    child.on("close", done);
+  });
+}
+
+app.post("/api/info", async (req, res) => {
   if (!requireReady(res)) return;
   const { url } = req.body || {};
   if (!looksLikeUrl(url))
     return res.status(400).json({ error: "올바른 URL 을 입력하세요." });
 
-  // 응답은 한 번만 (error·close·timeout 이 중복 전송하지 않도록 가드)
-  let responded = false;
-  let timer = null;
-  const respond = (code, body) => {
-    if (responded || res.headersSent) return;
-    responded = true;
-    if (timer) clearTimeout(timer);
-    res.status(code).json(body);
-  };
+  // 화면을 닫거나 새로고침하면 조회도 그만둔다
+  let child = null;
+  let gone = false;
+  res.on("close", () => {
+    if (res.writableEnded) return;
+    gone = true;
+    killTree(child);
+  });
+  const onSpawn = (c) => (child = c);
 
-  const args = [...COMMON_ARGS, "-J", "--no-playlist", "--no-warnings", url];
-  const child = spawn(YTDLP, args, { env: YT_ENV, windowsHide: true });
-  let out = "";
-  let err = "";
-  child.stdout.on("data", (d) => (out += d));
-  child.stderr.on("data", (d) => (err += d));
+  let r = await fetchInfo(url, onSpawn);
+  if (r.code !== 0 && !r.timedOut && !gone && maybeOutdated(r.err) && (await updateYtDlp()))
+    r = await fetchInfo(url, onSpawn);
+  if (gone) return;
+  if (r.timedOut)
+    return res
+      .status(504)
+      .json({ error: "정보 조회 시간이 초과되었습니다. 다시 시도해 주세요." });
+  if (r.code === -1)
+    return res.status(500).json({ error: "yt-dlp 실행에 실패했습니다." });
+  if (r.code !== 0) return res.status(400).json({ error: parseYtError(r.err) });
 
-  // 응답이 무한정 지연되지 않도록 60초 후 종료
-  timer = setTimeout(() => {
-    child.kill("SIGKILL");
-    respond(504, { error: "정보 조회 시간이 초과되었습니다. 다시 시도해 주세요." });
-  }, 60_000);
-
-  child.on("error", () =>
-    respond(500, { error: "yt-dlp 실행에 실패했습니다." })
-  );
-  child.on("close", (code) => {
-    if (responded) return;
-    if (code !== 0) return respond(400, { error: parseYtError(err) });
-    try {
-      const info = JSON.parse(out);
-      respond(200, {
-        id: info.id,
-        title: info.title,
-        uploader: info.uploader || info.channel || "",
-        duration: info.duration || 0,
-        thumbnail: info.thumbnail || "",
-      });
-    } catch {
-      respond(500, { error: "정보를 해석하지 못했습니다." });
-    }
+  let info;
+  try {
+    info = JSON.parse(r.out);
+  } catch {
+    return res.status(500).json({ error: "정보를 해석하지 못했습니다." });
+  }
+  const reason = unsupportedReason(info);
+  if (reason) return res.status(400).json({ error: reason });
+  if (info._type !== "playlist") rememberInfo(url, r.out);
+  res.json({
+    id: info.id,
+    title: info.title,
+    uploader: info.uploader || info.channel || "",
+    duration: info.duration || 0,
+    thumbnail: info.thumbnail || "",
+    maxRes: maxResolution(info),
   });
 });
 
 // ---------------------------------------------------------------------------
-// 다운로드 작업 생성
+// 다운로드 작업
 // ---------------------------------------------------------------------------
 app.post("/api/jobs", (req, res) => {
   if (!requireReady(res)) return;
@@ -229,95 +316,172 @@ app.post("/api/jobs", (req, res) => {
     return res.status(400).json({ error: "올바른 URL 을 입력하세요." });
   if (type !== "video" && type !== "audio")
     return res.status(400).json({ error: "type 은 video 또는 audio 여야 합니다." });
+  if (!QUALITIES.includes(String(quality)))
+    return res.status(400).json({ error: "지원하지 않는 화질입니다." });
 
-  const jobId = randomUUID();
-  const outDir = path.join(DOWNLOAD_ROOT, jobId);
-  fs.mkdirSync(outDir, { recursive: true });
-
-  const args = buildYtArgs({ url, type, quality, outDir });
-  const child = spawn(YTDLP, args, { env: YT_ENV, windowsHide: true });
-
+  const id = randomUUID();
   const job = {
-    id: jobId,
+    id,
+    url,
     type,
-    outDir,
-    status: "running",
+    quality: String(quality),
+    outDir: path.join(DOWNLOAD_ROOT, id),
+    status: "running", // running → done | error | canceled
     percent: 0,
+    eta: null, // 남은 시간(초), 모르면 null
     stage: type === "audio" ? "음원 추출 준비 중" : "영상 다운로드 준비 중",
+    note: null,
     error: null,
     filePath: null,
     fileName: null,
+    finishedAt: 0,
     listeners: new Set(),
-    child,
+    child: null,
   };
-  jobs.set(jobId, job);
-
-  let errBuf = "";
-  const handleLine = (line) => {
-    const m = line.match(/\[download\]\s+([\d.]+)%/);
-    if (m) {
-      job.percent = parseFloat(m[1]);
-      job.stage = type === "audio" ? "음원 다운로드 중" : "영상 다운로드 중";
-      emit(job);
-    } else if (/\[ExtractAudio\]|Extracting audio/i.test(line)) {
-      job.stage = "음원 변환 중";
-      emit(job);
-    } else if (/\[Merger\]|Merging formats/i.test(line)) {
-      job.stage = "영상 합치는 중";
-      emit(job);
-    }
-  };
-
-  attachLineReader(child.stdout, handleLine);
-  attachLineReader(child.stderr, (line) => {
-    errBuf += line + "\n";
-    handleLine(line);
+  fs.mkdirSync(job.outDir, { recursive: true });
+  jobs.set(id, job);
+  runJob(job).catch((e) => {
+    if (job.status !== "running") return; // 취소로 중단된 것
+    console.error("[오류] 다운로드 실패:", e.message);
+    settle(job, "error", { error: e.message });
   });
+  res.json({ jobId: id });
+});
 
-  child.on("error", () => {
-    job.status = "error";
-    job.error = "yt-dlp 실행에 실패했습니다.";
-    emit(job);
-    cleanupLater(job);
+// 작업을 끝난 상태로 바꾸고 화면에 알린다
+function settle(job, status, fields = {}) {
+  Object.assign(job, fields, { status, eta: null, finishedAt: Date.now() });
+  emit(job);
+  if (status !== "done") cleanupLater(job);
+}
+
+async function runJob(job) {
+  const infoJson = recallInfo(job.url);
+  let r = await downloadWithYtDlp(job, infoJson);
+  // 조회해 둔 정보로 안 되면(주소 만료 등) 처음부터 다시
+  if (r.code !== 0 && infoJson && job.status === "running") {
+    infoCache.delete(job.url);
+    r = await downloadWithYtDlp(job, null);
+  }
+  // 유튜브 변경 때문일 수 있으면 yt-dlp 를 최신으로 바꿔 한 번 더
+  if (r.code !== 0 && job.status === "running" && maybeOutdated(r.err) && (await updateYtDlp()))
+    r = await downloadWithYtDlp(job, null);
+  if (job.status !== "running") return;
+  if (r.code === -1) throw new Error("yt-dlp 실행에 실패했습니다.");
+  if (r.code !== 0) {
+    console.error("[yt-dlp]", r.err.trim()); // 원문은 로그에만
+    throw new Error(parseYtError(r.err));
+  }
+
+  let file = largestFile(job.outDir);
+  if (!file) throw new Error("다운로드된 파일을 찾지 못했습니다.");
+
+  if (job.type === "video") {
+    try {
+      file = await ensureCompatible(
+        file,
+        { ffmpeg: ffTool("ffmpeg"), ffprobe: ffTool("ffprobe"), env: YT_ENV },
+        {
+          onSpawn: (c) => (job.child = c),
+          canceled: () => job.status !== "running",
+          onStage: (stage) => {
+            job.stage = stage;
+          },
+          onProgress: (percent, eta) => {
+            // 화면에 보이는 값이 바뀔 때만 알린다
+            const changed = Math.floor(percent) !== Math.floor(job.percent) || percent === 0;
+            job.percent = percent;
+            job.eta = eta;
+            if (changed) emit(job);
+          },
+        }
+      );
+    } catch (e) {
+      if (job.status !== "running") return;
+      console.warn("[경고] 호환 형식 변환 실패, 원본을 그대로 제공:", e.message || e);
+      job.note = "H.264 로 변환하지 못해 원본 형식 그대로 저장했어요. 일부 프로그램에서 안 열릴 수 있어요.";
+    }
+  }
+  if (job.status !== "running") return;
+  settle(job, "done", {
+    filePath: file,
+    fileName: path.basename(file),
+    percent: 100,
+    stage: "완료",
   });
+}
 
-  child.on("close", (code) => {
-    if (job.status === "error") return;
-    if (code !== 0) {
-      job.status = "error";
-      job.error = parseYtError(errBuf);
-      emit(job);
-      cleanupLater(job);
-      return;
-    }
-    const files = fs.readdirSync(outDir).filter((f) => !f.endsWith(".part"));
-    if (files.length === 0) {
-      job.status = "error";
-      job.error = "다운로드된 파일을 찾지 못했습니다.";
-      emit(job);
-      cleanupLater(job);
-      return;
-    }
-    const finish = (file) => {
-      job.fileName = path.basename(file);
-      job.filePath = file;
-      job.percent = 100;
-      job.status = "done";
-      job.stage = "완료";
+// yt-dlp 로 job.outDir 에 내려받는다 → { code, err }. infoJson 이 있으면 조회를 건너뛴다
+function downloadWithYtDlp(job, infoJson) {
+  const args = [
+    ...COMMON_ARGS,
+    "--no-playlist",
+    "-I", "1", // 영상이 여러 개 든 페이지면 첫 번째만
+    "--no-warnings",
+    "--newline",
+    // 한글 등 원래 제목을 파일 이름에 그대로 살리고, Windows 에서 못 쓰는 문자만 바꾼다
+    // (--restrict-filenames 는 한글을 모두 지워 "_.mp3" 같은 이름이 됐음)
+    "--windows-filenames",
+    "-o", path.join(job.outDir, "%(title).200B.%(ext)s"),
+    ...(job.type === "audio" ? AUDIO_ARGS : videoFormatArgs(job.quality)),
+  ];
+  const infoFile = job.outDir + ".info.json";
+  if (infoJson) {
+    fs.writeFileSync(infoFile, infoJson);
+    args.push("--load-info-json", infoFile);
+  } else args.push(job.url);
+
+  return new Promise((resolve) => {
+    const child = spawnTool(YTDLP, args, YT_ENV);
+    job.child = child;
+    let err = "";
+    let files = 0; // 영상·소리를 따로 받으므로 몇 번째 파일인지
+    const handleLine = (line) => {
+      const p = parseProgress(line);
+      if (p) {
+        const what = job.type === "audio" ? "음원" : files > 1 ? "소리" : "영상";
+        job.stage = `${what} 다운로드 중`;
+        job.percent = p.percent;
+        job.eta = p.eta;
+      } else if (/^\[download\] Destination:/.test(line)) {
+        files++;
+        return;
+      } else if (/^\[ExtractAudio\]/.test(line)) {
+        Object.assign(job, { stage: "음원 변환 중", eta: null });
+      } else if (/^\[Merger\]/.test(line)) {
+        Object.assign(job, { stage: "영상 합치는 중", eta: null });
+      } else return;
       emit(job);
     };
-    const downloaded = path.join(outDir, files[0]);
-    if (type !== "video" || !HAS_FFMPEG) return finish(downloaded);
-    // H.264 + AAC MP4 가 아니면 변환해 어느 프로그램에서나 열리게 한다
-    ensureCompatibleVideo(job, downloaded)
-      .then(finish)
-      .catch((e) => {
-        console.warn("[경고] 호환 형식 변환 실패, 원본을 그대로 제공:", e.message || e);
-        if (job.status !== "error") finish(downloaded);
-      });
+    attachLineReader(child.stdout, handleLine);
+    attachLineReader(child.stderr, (line) => (err += line + "\n"));
+    const done = (code) => {
+      fs.rmSync(infoFile, { force: true });
+      resolve({ code, err });
+    };
+    child.on("error", () => done(-1));
+    child.on("close", done);
   });
+}
 
-  res.json({ jobId });
+// 결과 파일 (혹시 임시 파일이 남아 있어도 실제 영상을 고르도록 가장 큰 것)
+function largestFile(dir) {
+  const files = fs
+    .readdirSync(dir)
+    .filter((f) => !/\.(part|ytdl|temp)$/.test(f))
+    .map((f) => path.join(dir, f))
+    .sort((a, b) => fs.statSync(b).size - fs.statSync(a).size);
+  return files[0] || null;
+}
+
+app.post("/api/jobs/:id/cancel", (req, res) => {
+  const job = jobs.get(req.params.id);
+  if (!job) return res.status(404).json({ error: "작업을 찾을 수 없습니다." });
+  if (job.status === "running") {
+    settle(job, "canceled", { stage: "취소됨" });
+    killTree(job.child);
+  }
+  res.json({ ok: true });
 });
 
 // ---------------------------------------------------------------------------
@@ -339,12 +503,14 @@ app.get("/api/jobs/:id/events", (req, res) => {
       `data: ${JSON.stringify({
         status: job.status,
         percent: job.percent,
+        eta: job.eta,
         stage: job.stage,
+        note: job.note,
         error: job.error,
         fileName: job.fileName,
       })}\n\n`
     );
-    if (job.status === "done" || job.status === "error") res.end();
+    if (job.status !== "running") res.end();
   };
 
   job.listeners.add(send);
@@ -364,65 +530,14 @@ app.get("/api/jobs/:id/file", (req, res) => {
   if (!job || job.status !== "done" || !job.filePath) {
     return res.status(404).send("파일을 찾을 수 없습니다.");
   }
+  // 바로 지우지 않고 잠시 둔다 (브라우저가 저장을 막았거나 실수로 닫았을 때 '다시 저장')
   res.download(job.filePath, job.fileName, (err) => {
-    if (!err) cleanupLater(job, 5000);
+    if (!err) cleanupLater(job, KEEP_AFTER_SAVE);
   });
 });
 
 // ---------------------------------------------------------------------------
 // 헬퍼
-// ---------------------------------------------------------------------------
-function buildYtArgs({ url, type, quality, outDir }) {
-  const output = path.join(outDir, "%(title).200B.%(ext)s");
-  const base = [
-    ...COMMON_ARGS,
-    "--no-playlist",
-    "--no-warnings",
-    "--newline",
-    // 한글 등 원래 제목을 파일 이름에 그대로 살리고, Windows 에서 못 쓰는 문자만 바꾼다
-    // (--restrict-filenames 는 한글을 모두 지워 "_.mp3" 같은 이름이 됐음)
-    "--windows-filenames",
-    "-o",
-    output,
-  ];
-
-  if (type === "audio") {
-    if (HAS_FFMPEG) {
-      // 고정 비트레이트(CBR) MP3: 가변(VBR)보다 길이 표시·탐색이 정확해
-      // ProPresenter 같은 방송·예배 프로그램과 오래된 기기에서도 문제가 적다
-      base.push("-x", "--audio-format", "mp3", "--audio-quality", "192K");
-    } else {
-      base.push("-f", "bestaudio/best");
-    }
-  } else {
-    // 결과는 항상 가장 널리 호환되는 H.264 영상 + AAC 소리의 MP4 (아래 ensureCompatibleVideo).
-    // 유튜브는 H.264 를 대개 1080p 까지만 주고, 그보다 높은 화질은 AV1·VP9 뿐이다.
-    //  - 최고 화질: 4K(2160p)까지 가장 높은 해상도를 받고, H.264 가 아니면 변환
-    //    (같은 해상도면 H.264 를 골라 변환을 피한다. HDR 은 변환 시 색이 바래므로 SDR 우선)
-    //  - 해상도 지정: H.264 를 먼저 골라 변환 없이 바로 끝나게 (yt-dlp '-t mp4' 와 같은 정렬)
-    let selector;
-    if (quality === "best") {
-      base.push("-S", "lang,hdr:sdr,res:2160,fps,vcodec:h264,quality,acodec:aac");
-      selector = HAS_FFMPEG
-        ? "bv*[height<=2160]+ba/b[height<=2160]/b"
-        : "b[ext=mp4]/b";
-    } else {
-      base.push("-S", "vcodec:h264,lang,quality,res,fps,hdr:12,acodec:aac");
-      const h = parseInt(quality, 10);
-      selector = HAS_FFMPEG
-        ? `bv*[height<=${h}]+ba/b[height<=${h}]/b`
-        : `b[ext=mp4][height<=${h}]/b[height<=${h}]/b`;
-    }
-    base.push("-f", selector);
-    if (HAS_FFMPEG) base.push("--merge-output-format", "mp4");
-  }
-
-  base.push(url);
-  return base;
-}
-
-// ---------------------------------------------------------------------------
-// 호환 형식(H.264 + AAC, MP4) 보장
 // ---------------------------------------------------------------------------
 function ffTool(name) {
   const exe = process.platform === "win32" ? name + ".exe" : name;
@@ -431,133 +546,6 @@ function ffTool(name) {
     if (fs.existsSync(p)) return p;
   }
   return exe; // 시스템 PATH
-}
-
-function runTool(cmd, args, { onLine, onSpawn } = {}) {
-  return new Promise((resolve, reject) => {
-    const child = spawn(cmd, args, { env: YT_ENV, windowsHide: true });
-    if (onSpawn) onSpawn(child);
-    let out = "";
-    let err = "";
-    if (onLine) attachLineReader(child.stdout, onLine);
-    else child.stdout.on("data", (d) => (out += d));
-    child.stderr.on("data", (d) => {
-      err += d;
-      if (err.length > 20000) err = err.slice(-10000);
-    });
-    child.on("error", reject);
-    child.on("close", (code) =>
-      code === 0
-        ? resolve(out)
-        : reject(new Error(err.trim().split("\n").pop() || `exit ${code}`))
-    );
-  });
-}
-
-async function probeMedia(file) {
-  const out = await runTool(ffTool("ffprobe"), [
-    "-v", "error",
-    "-show_entries", "stream=codec_type,codec_name,pix_fmt,height:format=duration",
-    "-of", "json",
-    file,
-  ]);
-  const j = JSON.parse(out);
-  const streams = j.streams || [];
-  return {
-    video: streams.find((s) => s.codec_type === "video") || null,
-    audio: streams.find((s) => s.codec_type === "audio") || null,
-    duration: parseFloat(j.format?.duration) || 0,
-  };
-}
-
-// H.264 인코더 후보 (앞에서부터 시도). 하드웨어 인코더는 화질 지정 방식이 제각각이라
-// 해상도에 맞는 넉넉한 비트레이트를 준다.
-function videoEncoderCandidates(height) {
-  const mbps = height > 1440 ? 40 : height > 1080 ? 24 : height > 720 ? 12 : 6;
-  const rate = ["-b:v", `${mbps}M`, "-maxrate", `${Math.round(mbps * 1.5)}M`, "-bufsize", `${mbps * 2}M`];
-  const common = ["-pix_fmt", "yuv420p", "-profile:v", "high"];
-  const hw = [];
-  if (process.platform === "darwin") hw.push("h264_videotoolbox");
-  else if (process.platform === "win32") hw.push("h264_nvenc", "h264_qsv", "h264_amf");
-  return [
-    ...hw.map((name) => ["-c:v", name, ...rate, ...common]),
-    ["-c:v", "libx264", "-preset", "veryfast", "-crf", "20", ...common],
-  ];
-}
-
-// 이미 호환되면 그대로, 아니면 필요한 트랙만 다시 인코딩해 새 MP4 경로를 돌려준다
-async function ensureCompatibleVideo(job, file) {
-  const info = await probeMedia(file);
-  const v = info.video;
-  const a = info.audio;
-  const videoOk =
-    !v || (v.codec_name === "h264" && /^yuvj?420p$/.test(v.pix_fmt || ""));
-  const audioOk = !a || a.codec_name === "aac";
-  const isMp4 = path.extname(file).toLowerCase() === ".mp4";
-  if (videoOk && audioOk && isMp4) return file;
-
-  const base = file.slice(0, -path.extname(file).length);
-  const tmp = base + ".youdown-convert.mp4";
-  const target = base + ".mp4";
-
-  // 영상 인코더 후보: 컴퓨터의 하드웨어 인코더(4K 도 빠름) → 안 되면 소프트웨어(libx264)
-  const encoders = videoOk ? [["-c:v", "copy"]] : videoEncoderCandidates(v.height || 1080);
-  const audioArgs = audioOk ? ["-c:a", "copy"] : ["-c:a", "aac", "-b:a", "192k"];
-
-  const h = v?.height || 0;
-  job.stage =
-    !videoOk && h > 1080
-      ? `${h >= 2160 ? "4K" : h + "p"} 영상을 H.264 로 변환 중 (몇 분 걸릴 수 있어요)`
-      : "호환되는 형식(H.264)으로 변환 중";
-  let lastErr = null;
-  for (const enc of encoders) {
-    const args = ["-y", "-hide_banner", "-nostats", "-progress", "pipe:1", "-i", file,
-      "-map", "0:v:0?", "-map", "0:a:0?", ...enc, ...audioArgs,
-      "-movflags", "+faststart", tmp];
-    job.percent = 0;
-    emit(job);
-    try {
-      await runTool(ffTool("ffmpeg"), args, {
-        // 앱 종료 시 함께 정리되도록 현재 작업 프로세스로 등록
-        onSpawn: (child) => (job.child = child),
-        onLine: (line) => {
-          const m = line.match(/^out_time_(?:us|ms)=(\d+)/);
-          if (m && info.duration > 0) {
-            const pct = Math.min(99, (parseInt(m[1], 10) / 1e6 / info.duration) * 100);
-            if (pct - job.percent >= 1) {
-              job.percent = pct;
-              emit(job);
-            }
-          }
-        },
-      });
-      lastErr = null;
-      break;
-    } catch (e) {
-      lastErr = e;
-      fs.rmSync(tmp, { force: true });
-      if (enc[1] !== "libx264" && enc[1] !== "copy")
-        console.log(`  · ${enc[1]} 사용 불가 → 다음 방법으로 변환: ${e.message}`);
-    }
-  }
-  if (lastErr) throw lastErr;
-  fs.rmSync(file, { force: true });
-  fs.renameSync(tmp, target);
-  return target;
-}
-
-function attachLineReader(stream, onLine) {
-  let buf = "";
-  stream.setEncoding("utf8");
-  stream.on("data", (chunk) => {
-    buf += chunk;
-    const parts = buf.split(/[\r\n]/);
-    buf = parts.pop();
-    for (const line of parts) if (line.trim()) onLine(line.trim());
-  });
-  stream.on("end", () => {
-    if (buf.trim()) onLine(buf.trim());
-  });
 }
 
 function emit(job) {
@@ -570,50 +558,40 @@ function emit(job) {
   }
 }
 
-function parseYtError(err) {
-  if (!err) return "다운로드에 실패했습니다.";
-  const line = err
-    .split("\n")
-    .reverse()
-    .find((l) => /ERROR/i.test(l));
-  if (!line) return "다운로드에 실패했습니다.";
-  const cleaned = line.replace(/^ERROR:\s*/i, "").trim();
-  if (/Sign in to confirm|not a bot|429|Too Many Requests/i.test(cleaned))
-    return "유튜브가 봇으로 판단해 차단했습니다. 잠시 후 다시 시도하거나, 서버 배포 시에는 쿠키 설정이 필요합니다.";
-  if (/HTTP Error 403|Forbidden/i.test(cleaned))
-    return "유튜브가 다운로드를 거부했습니다(403). 잠시 후 다시 시도해 보세요.";
-  if (/Private video/i.test(cleaned)) return "비공개 영상입니다.";
-  if (/Video unavailable/i.test(cleaned)) return "이용할 수 없는 영상입니다.";
-  if (/is not a valid URL/i.test(cleaned)) return "올바른 URL 이 아닙니다.";
-  if (/Unsupported URL/i.test(cleaned)) return "지원하지 않는 URL 입니다.";
-  if (/DRM/i.test(cleaned)) return "DRM 으로 보호된 영상은 받을 수 없습니다.";
-  return cleaned.slice(0, 200);
-}
+const KEEP_AFTER_SAVE = 10 * 60 * 1000;
+const KEEP_MAX = 60 * 60 * 1000;
 
+function removeJob(job) {
+  try {
+    fs.rmSync(job.outDir, { recursive: true, force: true });
+  } catch {
+    /* Windows 에서 아직 잠겨 있으면 아래 정리 때 다시 */
+  }
+  jobs.delete(job.id);
+}
 function cleanupLater(job, delay = 60_000) {
-  setTimeout(() => {
-    try {
-      fs.rmSync(job.outDir, { recursive: true, force: true });
-    } catch {
-      /* ignore */
-    }
-    jobs.delete(job.id);
-  }, delay);
+  clearTimeout(job.cleanupTimer);
+  job.cleanupTimer = setTimeout(() => removeJob(job), delay);
 }
 
-setInterval(() => {
-  const cutoff = Date.now() - 60 * 60 * 1000;
+// 오래된 파일 정리: 저장하지 않고 둔 결과, 비정상 종료로 남은 폴더.
+// 진행 중인 작업은 아무리 오래 걸려도(긴 4K 변환 등) 건드리지 않는다.
+function sweep() {
+  const cutoff = Date.now() - KEEP_MAX;
+  for (const job of jobs.values())
+    if (job.status !== "running" && job.finishedAt < cutoff) removeJob(job);
   try {
     for (const name of fs.readdirSync(DOWNLOAD_ROOT)) {
-      if (name === "cookies.txt") continue;
+      if (name === "cookies.txt" || jobs.has(name)) continue;
       const p = path.join(DOWNLOAD_ROOT, name);
-      const st = fs.statSync(p);
-      if (st.mtimeMs < cutoff) fs.rmSync(p, { recursive: true, force: true });
+      if (fs.statSync(p).mtimeMs < cutoff) fs.rmSync(p, { recursive: true, force: true });
     }
   } catch {
     /* ignore */
   }
-}, 30 * 60 * 1000);
+}
+sweep();
+setInterval(sweep, 30 * 60 * 1000).unref();
 
 app.get("/api/health", (_req, res) => {
   res.json({
@@ -624,7 +602,7 @@ app.get("/api/health", (_req, res) => {
     bootPercent,
     bootError,
     ytDlp: !!YTDLP,
-    ffmpeg: HAS_FFMPEG,
+    ffmpeg: toolsReady,
     jsRuntime: !!DENO_BIN,
     cookies: !!COOKIES_FILE,
     translocated: TRANSLOCATED,
@@ -667,6 +645,8 @@ async function applyUpdate() {
   console.log(`  · 업데이트 받는 중… (${pendingUpdate.version})`);
   try {
     const apply = await prepareUpdate(pendingUpdate, (p) => (updateState.percent = p));
+    // 받는 사이 시작된 작업이 있으면 끝날 때까지 기다린다 (중간에 끊지 않게)
+    while (activeJobs() > 0) await new Promise((r) => setTimeout(r, 1000));
     updateState.state = "applying";
     updateState.percent = null;
     // 화면이 '적용 중'을 한 번 받아 갈 시간을 준 뒤 교체·재시작
@@ -674,18 +654,17 @@ async function applyUpdate() {
     // 열린 브라우저 탭의 연결(keep-alive·진행률 스트림)이 남아 있으면 close() 가
     // 끝나지 않아 업데이트가 멈출 수 있다 → 잠깐 기다린 뒤 남은 연결을 끊는다
     const srv = httpServer;
+    const port = srv.address().port;
     httpServer = null;
-    if (srv) {
-      await new Promise((r) => {
-        const done = setTimeout(r, 3000);
-        srv.close(() => {
-          clearTimeout(done);
-          r();
-        });
-        srv.closeIdleConnections?.();
-        setTimeout(() => srv.closeAllConnections?.(), 1000);
+    await new Promise((r) => {
+      const done = setTimeout(r, 3000);
+      srv.close(() => {
+        clearTimeout(done);
+        r();
       });
-    }
+      srv.closeIdleConnections();
+      setTimeout(() => srv.closeAllConnections(), 1000);
+    });
     try {
       fs.rmSync(INSTANCE_FILE, { force: true });
     } catch {
@@ -693,7 +672,7 @@ async function applyUpdate() {
     }
     const exe = apply();
     console.log(`  · ${pendingUpdate.version} 으로 교체 완료 → 다시 시작합니다.`);
-    launchNewVersion(exe);
+    launchNewVersion(exe, port);
     setTimeout(() => process.exit(0), 300);
   } catch (e) {
     updateState.state = "error";
@@ -847,13 +826,7 @@ function shutdown(reason, code = 0) {
   } catch {
     /* ignore */
   }
-  for (const j of jobs.values()) {
-    try {
-      j.child.kill();
-    } catch {
-      /* ignore */
-    }
-  }
+  killAll(); // 돌고 있던 다운로드·변환이 뒤에 남지 않게
   try {
     for (const name of fs.readdirSync(DOWNLOAD_ROOT)) {
       if (name !== "cookies.txt")
@@ -865,27 +838,47 @@ function shutdown(reason, code = 0) {
   process.exit(code);
 }
 process.on("SIGTERM", () => shutdown("종료 신호를 받았습니다."));
+process.on("SIGHUP", () => shutdown("창이 닫혀 종료합니다.")); // Windows: 검은 창 닫기
 process.on("SIGINT", () => shutdown("종료합니다."));
 
 // ---------------------------------------------------------------------------
-// 빈 포트 찾아서 서버 시작
+// 서버 시작 (원하는 포트가 사용 중이면 빈 포트로)
 // ---------------------------------------------------------------------------
-function findFreePort(preferred) {
+// 데스크톱 앱은 내 컴퓨터에서만 접속 가능하게(127.0.0.1),
+// 서버 배포(Docker 등)는 외부 접속을 위해 모든 인터페이스에서 대기
+const HOST = IS_DESKTOP ? "127.0.0.1" : undefined;
+
+// 다른 프로그램이 이 포트에서 응답하는지. 시험 삼아 열어 보지 않고 접속해 보는
+// 이유: 모든 인터페이스에서 잠깐이라도 열면 Windows 방화벽 경고창이 뜬다.
+function portInUse(port) {
   return new Promise((resolve) => {
-    const srv = net.createServer();
-    srv.once("error", () => {
-      // preferred 사용 중 → 임의 빈 포트
-      const s2 = net.createServer();
-      s2.listen(0, () => {
-        const port = s2.address().port;
-        s2.close(() => resolve(port));
-      });
-    });
-    srv.once("listening", () => {
-      srv.close(() => resolve(preferred));
-    });
-    srv.listen(preferred);
+    const s = net.connect({ host: "127.0.0.1", port });
+    const done = (used) => {
+      s.destroy();
+      resolve(used);
+    };
+    s.setTimeout(1000, () => done(true));
+    s.once("connect", () => done(true));
+    s.once("error", () => done(false));
   });
+}
+
+function listen(port) {
+  return new Promise((resolve, reject) => {
+    const server = app.listen(port, HOST);
+    server.once("listening", () => resolve(server));
+    server.once("error", reject);
+  });
+}
+
+async function startServer(preferred) {
+  if (IS_DESKTOP && (await portInUse(preferred))) return listen(0);
+  try {
+    return await listen(preferred);
+  } catch (e) {
+    if (e.code !== "EADDRINUSE" && e.code !== "EACCES") throw e;
+    return listen(0);
+  }
 }
 
 const AUTO_OPEN = process.env.YOUDOWN_NO_OPEN !== "1";
@@ -921,36 +914,34 @@ const AUTO_OPEN = process.env.YOUDOWN_NO_OPEN !== "1";
     setupFileLog();
   }
 
-  const port = await findFreePort(preferred);
-  // 데스크톱 앱은 내 컴퓨터에서만 접속 가능하게(127.0.0.1),
-  // 서버 배포(Docker 등)는 외부 접속을 위해 모든 인터페이스에서 대기
-  const host = IS_DESKTOP ? "127.0.0.1" : undefined;
-  const server = app.listen(port, host, () => {
-    httpServer = server;
-    const url = `http://${IS_DESKTOP ? "127.0.0.1" : "localhost"}:${port}`;
-    console.log(`\n  youdown ${VERSION} 실행 중 → ${url}`);
+  let server;
+  try {
+    server = await startServer(preferred);
+  } catch (e) {
+    console.error("[오류] 서버를 시작하지 못했습니다:", e.message);
+    process.exit(1);
+  }
+  httpServer = server;
+  const { port } = server.address();
+  const url = `http://${IS_DESKTOP ? "127.0.0.1" : "localhost"}:${port}`;
+  console.log(`\n  youdown ${VERSION} 실행 중 → ${url}`);
+  if (IS_DESKTOP) {
     console.log(
-      process.platform === "win32" && IS_DESKTOP
+      process.platform === "win32"
         ? "  이 창을 닫으면 youdown 이 종료됩니다. (브라우저 탭을 닫아도 잠시 후 자동 종료)\n"
         : "  브라우저 탭을 닫으면 잠시 후 자동으로 종료됩니다.\n"
     );
-    if (IS_DESKTOP) {
-      try {
-        fs.writeFileSync(INSTANCE_FILE, JSON.stringify({ pid: process.pid, port }));
-      } catch {
-        /* ignore */
-      }
-      startIdleWatch();
-      cleanupOldVersion();
-      registerLaunchLink(); // 다운로드 페이지의 'youdown 실행' 버튼용
-      setTimeout(checkUpdates, 1500);
+    try {
+      fs.writeFileSync(INSTANCE_FILE, JSON.stringify({ pid: process.pid, port }));
+    } catch {
+      /* ignore */
     }
-    if (AUTO_OPEN) openBrowser(url);
-    // 서버는 즉시 응답하고, 도구 준비는 백그라운드로 진행
-    initTools();
-  });
-  server.on("error", (e) => {
-    console.error("[오류] 서버를 시작하지 못했습니다:", e.message);
-    process.exit(1);
-  });
+    startIdleWatch();
+    cleanupOldVersion();
+    registerLaunchLink(); // 다운로드 페이지의 'youdown 실행' 버튼용
+    setTimeout(checkUpdates, 1500);
+  }
+  if (AUTO_OPEN) openBrowser(url);
+  // 서버는 즉시 응답하고, 도구 준비는 백그라운드로 진행
+  initTools();
 })();

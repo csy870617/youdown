@@ -21,6 +21,7 @@ const stageEl = $("stage");
 const percentEl = $("percent");
 const barFill = $("bar-fill");
 const progressNote = $("progress-note");
+const progressAction = $("progress-action"); // 진행 중엔 '취소', 끝나면 '다시 저장'
 
 const statusEl = $("status");
 const statusText = $("status-text");
@@ -31,6 +32,23 @@ const statusAction = $("status-action");
 
 let currentUrl = "";
 let selectedType = "video";
+
+// 서버에 JSON 으로 요청. 앱이 꺼져 있으면 알아들을 수 있는 말로 알려 준다
+async function post(path, body) {
+  let res;
+  try {
+    res = await fetch(path, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body || {}),
+    });
+  } catch {
+    throw new Error("youdown 에 연결하지 못했습니다. 앱이 켜져 있는지 확인해 주세요.");
+  }
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.error || "요청을 처리하지 못했습니다.");
+  return data;
+}
 
 // 상태 배너
 // type: "loading" | "error" | "warn" | ""
@@ -61,9 +79,13 @@ function setStatus(type, text, opts = {}) {
 }
 
 // 준비 상태 폴링 (최초 실행 시 yt-dlp/ffmpeg/deno 자동 설치 대기)
+let fetching = false; // 영상 정보를 불러오는 중
 function setReady(isReady) {
-  fetchBtn.disabled = !isReady;
+  const wasDisabled = urlInput.disabled;
+  fetchBtn.disabled = !isReady || fetching;
   urlInput.disabled = !isReady;
+  // 준비되면 바로 붙여넣을 수 있게
+  if (isReady && wasDisabled && document.activeElement === document.body) urlInput.focus();
 }
 
 let appReady = false;
@@ -72,6 +94,7 @@ let updating = false; // 업데이트 적용 → 재시작 중
 let knownVersion = null;
 let doneNoticeUntil = 0;
 let pollTimer = null;
+const PAGE_OPENED = Date.now();
 
 // 폴링은 항상 하나의 타이머로만 (중복 루프 방지)
 function schedulePoll(ms) {
@@ -158,14 +181,13 @@ async function pollHealth() {
         hint: "지금 받는 작업이 없을 때 눌러 주세요. 1분이면 끝나요.",
         action: { label: "지금 업데이트", onClick: startUpdate },
       });
-      schedulePoll(5000);
     } else if (h.translocated) {
       setStatus("warn", "youdown 을 '응용 프로그램' 폴더로 옮겨서 실행하면 더 안정적이에요.");
-    } else if (!h.ffmpeg) {
-      setStatus("warn", "ffmpeg 없음 — 음원은 원본 오디오, 영상은 단일 스트림으로 제공됩니다.");
     } else {
       setStatus("", "");
     }
+    // 켠 직후에는 자동 업데이트가 시작될 수 있어 자주, 그 뒤로는 가끔 확인
+    if (u.state !== "error") schedulePoll(Date.now() - PAGE_OPENED < 30_000 ? 2000 : 30_000);
   } catch {
     // 서버에 연결할 수 없음 (앱이 종료됨) → 다시 켜지면 자동으로 이어서 사용
     if (appReady || appGone || updating) showGone();
@@ -239,9 +261,26 @@ function fmtDuration(sec) {
   return h > 0 ? `${h}:${pad(m)}:${pad(s)}` : `${m}:${pad(s)}`;
 }
 
+// 이 컴퓨터에서 마지막에 고른 형식·화질을 기억한다 (저장 불가 환경이면 그냥 넘어감)
+function recall(key) {
+  try {
+    return localStorage.getItem("youdown-" + key);
+  } catch {
+    return null;
+  }
+}
+function remember(key, value) {
+  try {
+    localStorage.setItem("youdown-" + key, value);
+  } catch {
+    /* 이번 화면에만 적용 */
+  }
+}
+
 // 1) 정보 불러오기
 urlForm.addEventListener("submit", async (e) => {
   e.preventDefault();
+  if (fetchBtn.disabled) return;
   clearError();
   let url = urlInput.value.trim();
   if (!url) {
@@ -254,78 +293,95 @@ urlForm.addEventListener("submit", async (e) => {
     urlInput.value = url;
   }
 
+  fetching = true;
   fetchBtn.disabled = true;
   fetchBtn.textContent = "불러오는 중…";
   preview.classList.add("hidden");
-  progress.classList.add("hidden");
+  if (!jobRunning) progress.classList.add("hidden"); // 받는 중이면 진행률은 계속 보여 준다
 
   try {
-    const res = await fetch("/api/info", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ url }),
-    });
-    const data = await res.json();
-    if (!res.ok) throw new Error(data.error || "정보를 불러오지 못했습니다.");
-
+    const data = await post("/api/info", { url });
     currentUrl = url;
     if (data.thumbnail) thumb.src = data.thumbnail;
     else thumb.removeAttribute("src"); // 빈 src 는 페이지 주소를 다시 요청함
     thumb.style.visibility = data.thumbnail ? "visible" : "hidden";
     titleEl.textContent = data.title || "제목 없음";
     uploaderEl.textContent = data.uploader || "";
-    if (data.duration) {
-      durationEl.textContent = fmtDuration(data.duration);
-      durationEl.classList.remove("hidden");
-    } else {
-      durationEl.classList.add("hidden");
-    }
+    durationEl.textContent = fmtDuration(data.duration);
+    durationEl.classList.toggle("hidden", !data.duration);
+    showQualities(data.maxRes);
     preview.classList.remove("hidden");
   } catch (err) {
     showError(err.message);
   } finally {
+    fetching = false;
     fetchBtn.disabled = !appReady; // 그사이 앱이 준비 상태가 아니게 됐으면 그대로 막아 둠
     fetchBtn.textContent = "불러오기";
   }
 });
 
+// 링크를 붙여넣으면 바로 불러온다 ('불러오기'를 누르지 않아도 됨)
+urlInput.addEventListener("paste", () => {
+  setTimeout(() => {
+    if (/^(https?:\/\/\S+|([\w-]+\.)+[a-z]{2,}\/\S+)$/i.test(urlInput.value.trim()))
+      urlForm.requestSubmit();
+  });
+});
+
+// 이 영상에 있는 화질만 보여 준다 (예: 1080p 까지면 "최고 화질 (1080p)")
+function showQualities(maxRes) {
+  const name = maxRes >= 2160 ? "4K" : maxRes + "p";
+  for (const o of qualitySelect.options) {
+    if (o.value === "best") o.textContent = maxRes ? `최고 화질 (${name})` : "최고 화질 (최대 4K)";
+    else o.hidden = o.disabled = !!maxRes && +o.value > maxRes;
+  }
+  qualitySelect.value = recall("quality") || "720";
+  if (!qualitySelect.value || qualitySelect.selectedOptions[0].disabled) qualitySelect.value = "best";
+}
+qualitySelect.addEventListener("change", () => remember("quality", qualitySelect.value));
+
 // 2) 형식 선택 (영상/음원)
+function selectType(type) {
+  selectedType = type;
+  for (const b of typeSeg.children) {
+    const on = b.dataset.type === type;
+    b.classList.toggle("active", on);
+    b.setAttribute("aria-pressed", String(on));
+  }
+  // 음원이면 화질 선택 숨김
+  qualityGroup.classList.toggle("hidden", type === "audio");
+}
 typeSeg.addEventListener("click", (e) => {
   const btn = e.target.closest(".seg");
   if (!btn) return;
-  selectedType = btn.dataset.type;
-  [...typeSeg.children].forEach((b) => b.classList.toggle("active", b === btn));
-  // 음원이면 화질 선택 숨김
-  qualityGroup.classList.toggle("hidden", selectedType === "audio");
+  selectType(btn.dataset.type);
+  remember("type", selectedType);
 });
+selectType(recall("type") === "audio" ? "audio" : "video");
 
 // 3) 다운로드
+let jobRunning = false;
+
 downloadBtn.addEventListener("click", async () => {
   clearError();
+  jobRunning = true;
   downloadBtn.disabled = true;
-  downloadLabel.textContent = "시작 중…";
-
+  downloadLabel.textContent = "받는 중…";
   try {
-    const res = await fetch("/api/jobs", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        url: currentUrl,
-        type: selectedType,
-        quality: qualitySelect.value,
-      }),
+    const { jobId } = await post("/api/jobs", {
+      url: currentUrl,
+      type: selectedType,
+      quality: qualitySelect.value,
     });
-    const data = await res.json();
-    if (!res.ok) throw new Error(data.error || "다운로드를 시작하지 못했습니다.");
-
-    trackJob(data.jobId);
+    trackJob(jobId);
   } catch (err) {
     showError(err.message);
-    resetDownloadBtn();
+    endJob();
   }
 });
 
-function resetDownloadBtn() {
+function endJob() {
+  jobRunning = false;
   downloadBtn.disabled = false;
   downloadLabel.textContent = "다운로드";
 }
@@ -340,51 +396,74 @@ function saveFile(url) {
   a.remove();
 }
 
+function fmtEta(sec) {
+  if (typeof sec !== "number") return "";
+  if (sec < 60) return "1분 안에 끝나요";
+  const min = Math.round(sec / 60);
+  return min < 60 ? `약 ${min}분 남음` : `약 ${Math.floor(min / 60)}시간 ${min % 60}분 남음`;
+}
+
+function setProgress(stage, percent, note) {
+  const p = Math.round(percent) + "%";
+  stageEl.textContent = stage;
+  percentEl.textContent = p;
+  barFill.style.width = p;
+  progressNote.textContent = note;
+}
+function setAction(label, onClick) {
+  progressAction.textContent = label;
+  progressAction.disabled = false;
+  progressAction.onclick = onClick;
+}
+
 // 4) 진행률 추적 (SSE)
 function trackJob(jobId) {
   progress.classList.remove("hidden");
-  stageEl.textContent = "준비 중";
-  percentEl.textContent = "0%";
-  barFill.style.width = "0%";
-  progressNote.textContent = "";
+  setProgress("준비 중", 0, "");
+  setAction("취소", async () => {
+    progressAction.disabled = true;
+    // 결과는 진행률 스트림으로 온다. 연결이 안 되면 다시 누를 수 있게
+    await post(`/api/jobs/${jobId}/cancel`).catch(() => (progressAction.disabled = false));
+  });
 
   const es = new EventSource(`/api/jobs/${jobId}/events`);
-  let finished = false;
+  let lostTimer = null;
 
-  es.onmessage = (ev) => {
-    const s = JSON.parse(ev.data);
-    if (s.stage) stageEl.textContent = s.stage;
-    if (typeof s.percent === "number") {
-      const p = Math.round(s.percent);
-      percentEl.textContent = p + "%";
-      barFill.style.width = p + "%";
-    }
-
-    if (s.status === "done") {
-      finished = true;
-      es.close();
-      stageEl.textContent = "완료 — 저장을 시작합니다";
-      percentEl.textContent = "100%";
-      barFill.style.width = "100%";
-      progressNote.textContent = s.fileName ? "파일: " + s.fileName : "";
-      saveFile(`/api/jobs/${jobId}/file`);
-      setTimeout(resetDownloadBtn, 1500);
-    } else if (s.status === "error") {
-      finished = true;
-      es.close();
-      showError(s.error || "다운로드 중 오류가 발생했습니다.");
-      progress.classList.add("hidden");
-      resetDownloadBtn();
-    }
+  const stop = (error) => {
+    clearTimeout(lostTimer);
+    es.close();
+    progress.classList.add("hidden");
+    if (error) showError(error);
+    endJob();
   };
 
-  es.onerror = () => {
+  es.onmessage = (ev) => {
+    clearTimeout(lostTimer);
+    lostTimer = null;
+    const s = JSON.parse(ev.data);
+    if (s.status === "running") return setProgress(s.stage, s.percent, fmtEta(s.eta));
+    if (s.status === "canceled") return stop();
+    if (s.status === "error") return stop(s.error || "다운로드 중 오류가 발생했습니다.");
+
     es.close();
-    if (finished) return; // 완료·오류를 이미 받은 뒤 서버가 스트림을 닫은 경우
-    // 끝나기 전에 끊긴 경우 (변환 단계처럼 100% 에서 끊겨도 버튼이 멈춰 있지 않게)
-    showError("서버 연결이 끊어졌습니다. 다시 시도해주세요.");
-    progress.classList.add("hidden");
-    resetDownloadBtn();
+    const file = `/api/jobs/${jobId}/file`;
+    setProgress("완료 — 저장을 시작합니다", 100, s.note || (s.fileName ? "파일: " + s.fileName : ""));
+    setAction("다시 저장", async () => {
+      clearError();
+      const r = await fetch(file, { method: "HEAD" }).catch(() => null);
+      if (r?.ok) saveFile(file);
+      else showError("보관 시간이 지나 파일이 지워졌어요. 다시 다운로드해 주세요.");
+    });
+    saveFile(file);
+    setTimeout(endJob, 1500);
+  };
+
+  // 잠깐 끊긴 것(노트북 덮개 등)이면 브라우저가 스스로 다시 연결해 이어진다.
+  // 서버에 작업이 없거나 15초 안에 돌아오지 않을 때만 포기한다.
+  es.onerror = () => {
+    const lost = "youdown 과 연결이 끊어졌습니다. 다시 시도해 주세요.";
+    if (es.readyState === EventSource.CLOSED) stop(lost);
+    else lostTimer ??= setTimeout(() => stop(lost), 15_000);
   };
 }
 
@@ -397,9 +476,5 @@ themeBtn.addEventListener("click", () => {
   if (dark) root.dataset.theme = "dark";
   else delete root.dataset.theme;
   themeBtn.setAttribute("aria-pressed", String(dark));
-  try {
-    localStorage.setItem("youdown-theme", dark ? "dark" : "light");
-  } catch {
-    /* 저장 불가 환경이면 이번 화면에만 적용 */
-  }
+  remember("theme", dark ? "dark" : "light");
 });

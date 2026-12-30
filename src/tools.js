@@ -3,6 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import os from "node:os";
 import https from "node:https";
+import { runTool } from "./proc.js";
 
 const isWin = process.platform === "win32";
 const isMac = process.platform === "darwin";
@@ -71,7 +72,20 @@ async function extract(archive, dir) {
 // 리다이렉트를 따라가며 파일 다운로드 (진행률 콜백 지원).
 // dest 에 바로 쓰지 않고 .part 에 받은 뒤 이름을 바꿔, 중간에 끊겨도
 // 반쯤 받은 파일이 "설치됨"으로 오인되지 않게 한다.
-export function download(url, dest, onProgress, redirects = 0) {
+// 잠깐 끊기는 와이파이 등에 대비해 실패하면 두 번까지 다시 시도한다.
+export async function download(url, dest, onProgress) {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return await downloadOnce(url, dest, onProgress);
+    } catch (e) {
+      const permanent = e.status >= 400 && e.status < 500; // 404 등은 다시 해도 같다
+      if (attempt >= 3 || permanent || e.code === "ENOSPC") throw e;
+      await new Promise((r) => setTimeout(r, attempt * 1500));
+    }
+  }
+}
+
+function downloadOnce(url, dest, onProgress, redirects = 0) {
   return new Promise((resolve, reject) => {
     if (redirects > 8) {
       return reject(new Error("리다이렉트가 너무 많습니다: " + url));
@@ -88,14 +102,16 @@ export function download(url, dest, onProgress, redirects = 0) {
           res.resume();
           // 상대 경로 리다이렉트도 처리
           const next = new URL(res.headers.location, url).href;
-          return download(next, dest, onProgress, redirects + 1).then(
+          return downloadOnce(next, dest, onProgress, redirects + 1).then(
             resolve,
             reject
           );
         }
         if (res.statusCode !== 200) {
           res.resume();
-          return reject(new Error(`HTTP ${res.statusCode} · ${url}`));
+          return reject(
+            Object.assign(new Error(`HTTP ${res.statusCode} · ${url}`), { status: res.statusCode })
+          );
         }
         const total = parseInt(res.headers["content-length"] || "0", 10);
         let got = 0;
@@ -119,6 +135,8 @@ export function download(url, dest, onProgress, redirects = 0) {
         file.on("finish", () =>
           file.close(() => {
             if (settled) return;
+            if (total && got !== total)
+              return fail(new Error("다운로드가 중간에 끊겼습니다."));
             settled = true;
             try {
               fs.renameSync(part, dest);
@@ -136,6 +154,26 @@ export function download(url, dest, onProgress, redirects = 0) {
   });
 }
 
+// github.com/<repo>/releases/latest 는 최신 태그 페이지로 리다이렉트된다.
+// API(시간당 호출 제한 있음)를 쓰지 않고 그 주소에서 버전을 읽는다.
+export function latestTag(repo) {
+  return new Promise((resolve, reject) => {
+    const req = https.request(
+      `https://github.com/${repo}/releases/latest`,
+      { method: "HEAD", headers: { "User-Agent": "youdown" } },
+      (res) => {
+        res.resume();
+        const m = (res.headers.location || "").match(/\/releases\/tag\/([^/?#]+)/);
+        if (m) resolve(decodeURIComponent(m[1]));
+        else reject(new Error("최신 버전을 확인하지 못했습니다 (HTTP " + res.statusCode + ")"));
+      }
+    );
+    req.setTimeout(10_000, () => req.destroy(new Error("시간 초과")));
+    req.on("error", reject);
+    req.end();
+  });
+}
+
 // 파일을 임시 이름으로 복사한 뒤 교체 (중간에 꺼져도 반쪽 파일 방지)
 function installFile(src, dst) {
   const tmp = dst + ".part";
@@ -147,45 +185,114 @@ function installFile(src, dst) {
 const pct = (p) => Math.round(p * 100);
 
 // ------- yt-dlp -------
-function ytdlpName() {
-  return isWin ? "yt-dlp.exe" : "yt-dlp";
-}
-function ytdlpUrl() {
-  const base = "https://github.com/yt-dlp/yt-dlp/releases/latest/download/";
-  if (isWin) return base + "yt-dlp.exe";
-  if (isMac) return base + "yt-dlp_macos"; // Intel·Apple Silicon 공용
-  return base + (arch === "arm64" ? "yt-dlp_linux_aarch64" : "yt-dlp_linux");
+// 파일 하나짜리 배포판은 실행할 때마다 압축을 푸느라 1초 넘게 걸리므로, 미리 풀어
+// 두는 배포판(zip)을 쓴다 (실행이 2~3배 빠름). 버전마다 폴더를 따로 두어
+// (yt-dlp-2026.12.06/) 다운로드 중에도 안전하게 새 버전으로 바꿀 수 있다.
+const YTDLP_REPO = "yt-dlp/yt-dlp";
+const YTDLP_DIR = /^yt-dlp-(\d[\w.]*)$/;
+
+function ytdlpAsset() {
+  if (isWin) return { zip: "yt-dlp_win.zip", bin: "yt-dlp.exe" };
+  if (isMac) return { zip: "yt-dlp_macos.zip", bin: "yt-dlp_macos" }; // Intel·Apple Silicon 공용
+  const name = arch === "arm64" ? "yt-dlp_linux_aarch64" : "yt-dlp_linux";
+  return { zip: name + ".zip", bin: name };
 }
 
-const WEEK_MS = 7 * 24 * 60 * 60 * 1000;
+// 설치된 버전들, 최신이 앞
+function installedYtDlp() {
+  let names = [];
+  try {
+    names = fs.readdirSync(BIN_DIR);
+  } catch {
+    /* 아직 설치 전 */
+  }
+  return names
+    .filter((n) => YTDLP_DIR.test(n))
+    .map((n) => ({
+      version: n.match(YTDLP_DIR)[1],
+      dir: path.join(BIN_DIR, n),
+      bin: path.join(BIN_DIR, n, ytdlpAsset().bin),
+    }))
+    .filter((v) => fs.existsSync(v.bin))
+    .sort((a, b) => b.version.localeCompare(a.version, "en", { numeric: true }));
+}
+
+async function installYtDlp(tag, onProgress) {
+  ensureDirs();
+  const { zip, bin } = ytdlpAsset();
+  const archive = path.join(TMP_DIR, zip);
+  const work = path.join(TMP_DIR, "yt-dlp-extract");
+  await download(
+    `https://github.com/${YTDLP_REPO}/releases/download/${tag}/${zip}`,
+    archive,
+    onProgress
+  );
+  fs.rmSync(work, { recursive: true, force: true });
+  fs.mkdirSync(work, { recursive: true });
+  await extract(archive, work);
+  fs.rmSync(archive, { force: true });
+  const exe = path.join(work, bin);
+  if (!isWin) fs.chmodSync(exe, 0o755);
+  // 실제로 실행되는지 확인한 뒤에만 사용한다 (깨진 파일로 앱이 멈추지 않게)
+  await runTool(exe, ["--version"]);
+  const dir = path.join(BIN_DIR, `yt-dlp-${tag}`);
+  fs.rmSync(dir, { recursive: true, force: true });
+  // Windows 는 백신이 방금 푼 파일을 검사하는 동안 이름을 못 바꿀 수 있어 잠시 재시도
+  for (let i = 0; ; i++) {
+    try {
+      fs.renameSync(work, dir);
+      break;
+    } catch (e) {
+      if (i >= 10) throw e;
+      await new Promise((r) => setTimeout(r, 500));
+    }
+  }
+  return path.join(dir, bin);
+}
 
 async function resolveYtDlp(log) {
-  const cached = path.join(BIN_DIR, ytdlpName());
-  if (fs.existsSync(cached)) {
-    // 오래된 캐시는 갱신 (YouTube 변경으로 인한 실패 방지). 실패 시 기존 것 사용.
-    if (Date.now() - fs.statSync(cached).mtimeMs > WEEK_MS) {
+  const [newest, ...old] = installedYtDlp();
+  if (newest) {
+    for (const v of old) {
       try {
-        log("yt-dlp 업데이트 중…");
-        const tmp = cached + ".new";
-        await download(ytdlpUrl(), tmp);
-        if (!isWin) fs.chmodSync(tmp, 0o755);
-        fs.renameSync(tmp, cached);
+        fs.rmSync(v.dir, { recursive: true, force: true });
       } catch {
-        /* 갱신 실패 시 기존 캐시 사용 */
+        /* 다음에 */
       }
     }
-    return cached;
+    return newest.bin;
   }
-  if (onPath("yt-dlp")) return "yt-dlp";
-  ensureDirs();
+  // 예전 버전의 youdown 이 받아 둔 파일이 있으면 일단 그것으로 바로 시작
+  // (새 배포판은 refreshYtDlp 가 뒤에서 받는다)
+  const legacy = path.join(BIN_DIR, isWin ? "yt-dlp.exe" : "yt-dlp");
+  if (fs.existsSync(legacy)) return legacy;
+  // 개발·Docker 실행만 시스템 것을 쓴다. 앱에서는 사용자가 예전에 깔아 둔
+  // 오래된 yt-dlp 가 잡혀 유튜브가 안 받아지는 일을 막는다.
+  if (!process.pkg && onPath("yt-dlp")) return "yt-dlp";
   log("다운로드 엔진(yt-dlp) 받는 중…", 0);
-  const tmp = path.join(TMP_DIR, ytdlpName());
-  await download(ytdlpUrl(), tmp, (p) =>
+  return installYtDlp(await latestTag(YTDLP_REPO), (p) =>
     log(`다운로드 엔진(yt-dlp) 받는 중… ${pct(p)}%`, p)
   );
-  installFile(tmp, cached);
-  fs.rmSync(tmp, { force: true });
-  return cached;
+}
+
+// 더 새 yt-dlp 가 있으면 받아서 그 경로를, 이미 최신이면 null 을 돌려준다.
+// 지금 돌고 있는 작업은 예전 폴더의 것을 계속 쓰므로 언제 불러도 안전하다.
+let refreshing = null;
+export function refreshYtDlp(current) {
+  if (current === "yt-dlp") return Promise.resolve(null); // 시스템 것은 건드리지 않음
+  refreshing ??= (async () => {
+    const tag = await latestTag(YTDLP_REPO);
+    if (installedYtDlp()[0]?.version === tag) return null;
+    const bin = await installYtDlp(tag);
+    try {
+      fs.rmSync(path.join(BIN_DIR, isWin ? "yt-dlp.exe" : "yt-dlp"), { force: true });
+    } catch {
+      /* 사용 중이면 남겨 둠 — 새 폴더가 우선이라 문제없음 */
+    }
+    console.log(`  · yt-dlp ${tag} 로 업데이트했습니다.`);
+    return bin;
+  })().finally(() => (refreshing = null));
+  return refreshing;
 }
 
 // ------- ffmpeg -------
@@ -229,9 +336,11 @@ function findFileRecursive(dir, name) {
 }
 
 async function resolveFfmpeg(log) {
-  const cached = path.join(BIN_DIR, ffmpegBinName());
-  if (fs.existsSync(cached)) return BIN_DIR;
-  if (onPath("ffmpeg")) return null; // 시스템 ffmpeg 사용 (--ffmpeg-location 불필요)
+  // ffmpeg(변환)와 ffprobe(형식 확인)가 모두 있어야 한다
+  const bins = [isWin ? "ffprobe.exe" : "ffprobe", ffmpegBinName()];
+  const installed = () => bins.every((b) => fs.existsSync(path.join(BIN_DIR, b)));
+  if (installed()) return BIN_DIR;
+  if (onPath("ffmpeg") && onPath("ffprobe")) return null; // 시스템 것 사용
 
   ensureDirs();
   const extractDir = path.join(TMP_DIR, "ffmpeg-extract");
@@ -252,14 +361,13 @@ async function resolveFfmpeg(log) {
     fs.rmSync(archive, { force: true });
   }
 
-  // ffprobe 를 먼저, ffmpeg 를 마지막에 설치 → ffmpeg 존재 = 설치 완료
-  for (const bin of [isWin ? "ffprobe.exe" : "ffprobe", ffmpegBinName()]) {
+  for (const bin of bins) {
     const src = findFileRecursive(extractDir, bin);
     if (src) installFile(src, path.join(BIN_DIR, bin));
   }
   fs.rmSync(extractDir, { recursive: true, force: true });
 
-  if (!fs.existsSync(cached)) throw new Error("ffmpeg 설치에 실패했습니다.");
+  if (!installed()) throw new Error("ffmpeg 설치에 실패했습니다.");
   return BIN_DIR;
 }
 
@@ -331,8 +439,6 @@ export async function ensureTools(log = () => {}) {
   return {
     ytdlp,
     ffmpegDir,
-    hasFfmpeg: ffmpegDir !== null || onPath("ffmpeg"),
     deno,
-    appDir: APP_DIR,
   };
 }

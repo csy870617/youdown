@@ -8,9 +8,8 @@
 import fs from "node:fs";
 import path from "node:path";
 import os from "node:os";
-import https from "node:https";
 import { spawn } from "node:child_process";
-import { download, run } from "./tools.js";
+import { download, latestTag, run } from "./tools.js";
 
 const REPO = "csy870617/youdown";
 const isWin = process.platform === "win32";
@@ -24,27 +23,6 @@ export function isNewer(latest, current) {
     if ((a[i] || 0) !== (b[i] || 0)) return (a[i] || 0) > (b[i] || 0);
   }
   return false;
-}
-
-// github.com/.../releases/latest 는 최신 태그 페이지로 리다이렉트된다.
-// API(시간당 호출 제한 있음)를 쓰지 않고 그 주소에서 버전을 읽는다.
-function latestTag() {
-  return new Promise((resolve, reject) => {
-    const req = https.request(
-      `https://github.com/${REPO}/releases/latest`,
-      { method: "HEAD", headers: { "User-Agent": "youdown" } },
-      (res) => {
-        res.resume();
-        const loc = res.headers.location || "";
-        const m = loc.match(/\/releases\/tag\/([^/?#]+)/);
-        if (m) resolve(decodeURIComponent(m[1]));
-        else reject(new Error("최신 버전을 확인하지 못했습니다 (HTTP " + res.statusCode + ")"));
-      }
-    );
-    req.setTimeout(10_000, () => req.destroy(new Error("시간 초과")));
-    req.on("error", reject);
-    req.end();
-  });
 }
 
 // 이 플랫폼이 스스로 업데이트할 수 있는 위치에서 실행 중인지
@@ -81,7 +59,7 @@ function assetName() {
 export async function checkForUpdate(currentVersion) {
   const name = assetName();
   if (!name || !currentVersion) return null;
-  const tag = await latestTag();
+  const tag = await latestTag(REPO);
   const latest = tag.replace(/^v/, "");
   if (!isNewer(latest, currentVersion)) return null;
   return {
@@ -100,6 +78,16 @@ export function cleanupOldVersion() {
   }
 }
 
+// 새 것을 제자리에 넣는다. 실패하면 이전 버전을 되돌려 앱이 사라지지 않게 한다.
+function swapIn(fresh, target, backup) {
+  try {
+    fs.renameSync(fresh, target);
+  } catch (e) {
+    fs.renameSync(backup, target);
+    throw e;
+  }
+}
+
 // 새 버전을 받아 교체할 준비까지 (서버는 계속 동작)
 // 반환: 교체 후 실행할 새 실행파일 경로를 돌려주는 apply() 함수
 export async function prepareUpdate(update, onProgress) {
@@ -110,7 +98,7 @@ export async function prepareUpdate(update, onProgress) {
     return () => {
       fs.rmSync(exe + ".old", { force: true });
       fs.renameSync(exe, exe + ".old"); // 실행 중인 파일도 이름 변경은 가능
-      fs.renameSync(next, exe);
+      swapIn(next, exe, exe + ".old");
       return exe;
     };
   }
@@ -132,7 +120,7 @@ export async function prepareUpdate(update, onProgress) {
     return () => {
       const old = path.join(work, "old.app");
       fs.renameSync(bundle, old); // 같은 볼륨 안에서 이동 → 순식간에 교체
-      fs.renameSync(fresh, bundle);
+      swapIn(fresh, bundle, old);
       fs.rmSync(work, { recursive: true, force: true }); // 이전 버전 삭제
       return path.join(bundle, "Contents", "MacOS", binName);
     };
@@ -140,9 +128,10 @@ export async function prepareUpdate(update, onProgress) {
   throw new Error("이 환경에서는 자동 업데이트를 지원하지 않습니다.");
 }
 
-// 새 버전을 백그라운드로 실행 (현재 프로세스는 곧 종료)
-export function launch(exe) {
-  const env = { ...process.env, YOUDOWN_UPDATED: "1", YOUDOWN_NO_OPEN: "1" };
+// 새 버전을 백그라운드로 실행 (현재 프로세스는 곧 종료).
+// 같은 포트를 쓰게 해 열려 있던 브라우저 화면이 그대로 이어지게 한다.
+export function launch(exe, port) {
+  const env = { ...process.env, YOUDOWN_UPDATED: "1", YOUDOWN_NO_OPEN: "1", PORT: String(port) };
   delete env.YOUDOWN_FAKE_VERSION; // 테스트용 값이 새 버전에 이어지지 않게
   if (isMac) {
     env.YOUDOWN_APP = "1";

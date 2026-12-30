@@ -7,9 +7,9 @@
 ## 특징
 
 - 🔗 링크 붙여넣기 한 번으로 제목·썸네일·길이 미리보기
-- 🎬 영상은 MP4 (최고화질 / 1080p / 720p / 480p / 360p 선택)
-- 🎵 음원은 MP3 로 추출
-- 📊 다운로드 진행률 실시간 표시 (SSE)
+- 🎬 영상은 어디서나 열리는 H.264 + AAC MP4 (최고 화질은 4K 까지)
+- 🎵 음원은 MP3 (192kbps)
+- 📊 진행률·남은 시간 표시, 언제든 취소
 - 🖱 **더블클릭 실행** — 실행하면 브라우저가 자동으로 열림
 - 📦 **설치 불필요** — 최초 실행 시 yt-dlp·ffmpeg 를 자동으로 내려받음
 
@@ -54,8 +54,9 @@ npm start        # 브라우저 자동 오픈
 
 ```bash
 npm install
-npm run build          # dist/ 에 3개 OS 실행파일 생성
-# 또는 특정 OS만: npm run build:win / build:mac / build:linux
+npm test               # 단위 테스트
+npm run build          # dist/ 에 Mac·Windows 실행파일 생성
+# 또는 특정 OS만: npm run build:win / build:mac
 ```
 
 > Actions 의 **Release** 워크플로를 실행하면(또는 `v1.1.0` 같은 태그 푸시) Mac(한 줄 설치용 .zip)·
@@ -69,7 +70,12 @@ npm run build          # dist/ 에 3개 OS 실행파일 생성
 youdown/
 ├─ server.js          # Express 서버 + yt-dlp 연동, 진행률 SSE, 자동 오픈
 ├─ src/
-│  ├─ tools.js        # yt-dlp·ffmpeg 자동 탐색/다운로드
+│  ├─ tools.js        # yt-dlp·ffmpeg·deno 자동 설치와 yt-dlp 갱신
+│  ├─ ytdlp.js        # 화질 선택·오류 문구
+│  ├─ convert.js      # H.264 + AAC MP4 변환
+│  ├─ proc.js         # 외부 도구 실행·종료
+│  ├─ updater.js      # 앱 자동 업데이트
+│  ├─ launchlink.js   # youdown:// 링크 등록
 │  └─ open.js         # 기본 브라우저 자동 실행
 ├─ public/
 │  ├─ index.html      # 페이지
@@ -89,8 +95,9 @@ youdown/
 | `POST` | `/api/info` | `{ url }` → 제목·썸네일·길이 등 메타데이터 |
 | `POST` | `/api/jobs` | `{ url, type, quality }` → 다운로드 작업 시작, `{ jobId }` 반환 |
 | `GET` | `/api/jobs/:id/events` | 진행률 실시간 스트림 (Server-Sent Events) |
+| `POST` | `/api/jobs/:id/cancel` | 다운로드 취소 |
 | `GET` | `/api/jobs/:id/file` | 완료된 파일 다운로드 |
-| `GET` | `/api/health` | yt-dlp / ffmpeg 설치 여부 |
+| `GET` | `/api/health` | 준비 상태·버전·업데이트 상태 |
 
 `type` 은 `video` 또는 `audio`, `quality` 는 `best` / `1080` / `720` / `480` / `360` 입니다.
 
