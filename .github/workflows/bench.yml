@@ -1,0 +1,26 @@
+name: Bench (temporary)
+on:
+  push:
+    paths: [".github/workflows/bench.yml"]
+jobs:
+  b:
+    strategy:
+      matrix:
+        include:
+          - { os: macos-latest, one: yt-dlp_macos, zip: yt-dlp_macos.zip, bin: yt-dlp_macos }
+          - { os: windows-latest, one: yt-dlp.exe, zip: yt-dlp_win.zip, bin: yt-dlp.exe }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 8
+    steps:
+      - shell: bash
+        run: |
+          B=https://github.com/yt-dlp/yt-dlp/releases/latest/download
+          curl -sL -o one-${{ matrix.one }} $B/${{ matrix.one }}
+          curl -sL -o d.zip $B/${{ matrix.zip }}
+          mkdir d
+          if [ "$RUNNER_OS" = Windows ]; then /c/Windows/System32/tar.exe -xf d.zip -C d; else tar -xf d.zip -C d; fi
+          ls -la d | head; chmod +x one-* d/${{ matrix.bin }}
+          for i in 1 2 3 4; do
+            echo "== $i onefile"; time ./one-${{ matrix.one }} --version
+            echo "== $i onedir"; time ./d/${{ matrix.bin }} --version
+          done
