@@ -3,7 +3,6 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <meta name="color-scheme" content="light dark" />
     <script>
       // 기본은 라이트 모드, 사용자가 고르면 기억
       try { if (localStorage.getItem("youdown-theme") === "dark") document.documentElement.dataset.theme = "dark"; } catch {}
@@ -12,127 +11,106 @@
     <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
     <link rel="icon" type="image/png" sizes="32x32" href="/favicon-32.png" />
     <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
+    <!-- 글꼴: Pretendard (다운로드 페이지와 같음). 못 받으면 기본 글꼴로 보인다. -->
+    <link rel="stylesheet" crossorigin="anonymous" media="print" onload="this.media='all'"
+      href="https://cdn.jsdelivr.net/npm/pretendard@1.3.9/dist/web/variable/pretendardvariable-dynamic-subset.css"
+      integrity="sha384-uR1wgObmx89ZQ4VVXHdzjbDJZ1PvBK01K+E3GebmaBKdZ87qRJvBWPoPbzWeEd5T" />
     <link rel="stylesheet" href="/style.css" />
   </head>
   <body>
-    <div class="glow" aria-hidden="true"></div>
-    <button id="theme" class="theme-btn" type="button" aria-label="다크 모드" aria-pressed="false" title="라이트/다크 모드">
-      <svg class="moon" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M20 14.5A8 8 0 019.5 4a8 8 0 1010.5 10.5z" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/></svg>
-      <svg class="sun" viewBox="0 0 24 24" fill="none" aria-hidden="true"><circle cx="12" cy="12" r="4" stroke="currentColor" stroke-width="1.8"/><path d="M12 2.5v2M12 19.5v2M4.6 4.6l1.4 1.4M18 18l1.4 1.4M2.5 12h2M19.5 12h2M4.6 19.4L6 18M18 6l1.4-1.4" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>
-    </button>
+    <header class="top">
+      <div class="brand"><img src="/favicon.svg" alt="" /><span>youdown</span></div>
+      <button id="theme" class="theme-btn" type="button" aria-label="다크 모드" aria-pressed="false" title="라이트/다크 모드">
+        <svg class="moon" viewBox="0 0 24 24" aria-hidden="true"><path d="M20.5 14.5A8.5 8.5 0 0 1 9.5 3.5a8.5 8.5 0 1 0 11 11z"/></svg>
+        <svg class="sun" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4.5"/><path d="M12 1.5v3M12 19.5v3M1.5 12h3M19.5 12h3M4.6 4.6l2.1 2.1M17.3 17.3l2.1 2.1M4.6 19.4l2.1-2.1M17.3 6.7l2.1-2.1"/></svg>
+      </button>
+    </header>
 
-    <main class="app">
-      <header class="hero">
-        <div class="brand">
-          <span class="brand-mark">▶</span>
-          <span class="brand-name">youdown</span>
-        </div>
-        <p class="hero-sub">
-          링크만 붙여넣으면 영상(MP4) 또는 음원(MP3)으로 저장됩니다.
-        </p>
-      </header>
-
-      <div id="status" class="status hidden" role="status">
-        <span class="status-dot"></span>
-        <div class="status-body">
-          <span id="status-text"></span>
-          <span id="status-hint" class="status-hint hidden"></span>
-          <div id="status-bar" class="status-bar hidden">
-            <div id="status-bar-fill" class="status-bar-fill"></div>
-          </div>
-        </div>
-        <button id="status-action" type="button" class="status-action hidden"></button>
+    <main>
+      <!-- 사용을 막지 않는 알림 (새 버전 등) -->
+      <div id="notice" class="notice hidden" role="status">
+        <p><span id="notice-text"></span> <span id="notice-hint" class="dim"></span></p>
+        <button id="notice-action" type="button" class="small-btn hidden"></button>
       </div>
 
-      <section class="panel">
-        <form id="url-form" class="url-form" autocomplete="off" novalidate>
-          <div class="input-wrap">
-            <svg class="input-icon" viewBox="0 0 24 24" fill="none" aria-hidden="true">
-              <path d="M9 15l6-6M10.5 6.5l1-1a4.243 4.243 0 016 6l-1 1M13.5 17.5l-1 1a4.243 4.243 0 01-6-6l1-1"
-                stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
-            </svg>
-            <input
-              id="url"
-              type="url"
-              placeholder="https://youtube.com/watch?v=…"
-              required
-            />
-          </div>
-          <button id="fetch-btn" type="submit" class="btn btn-ghost">불러오기</button>
-        </form>
-        <p id="input-error" class="error hidden" role="alert"></p>
-      </section>
+      <!-- 1. 링크 -->
+      <form id="url-form" class="link-bar" autocomplete="off" novalidate>
+        <input id="url" type="url" aria-label="유튜브 링크" placeholder="유튜브 링크를 여기에 붙여넣으세요" />
+        <button id="fetch-btn" type="submit">불러오기</button>
+      </form>
+      <p id="input-error" class="error" role="alert"></p>
 
-      <section id="preview" class="panel preview hidden">
-        <div class="preview-media">
+      <div class="desk">
+        <!-- 2. 화면: 준비 상태·미리보기·진행률이 모두 여기에 나온다 -->
+        <section id="screen" class="screen" data-state="empty" aria-label="영상">
           <img id="thumb" alt="" />
-          <span id="duration" class="duration-badge hidden"></span>
-        </div>
 
-        <div class="preview-body">
-          <h2 id="title" class="preview-title"></h2>
-          <p id="uploader" class="preview-uploader"></p>
+          <div class="pane empty">
+            <h1>링크만 붙여넣으면 저장돼요</h1>
+            <p>영상은 MP4, 음원은 MP3 로 받아요.</p>
+            <button id="paste-btn" type="button" class="paste-btn">복사한 링크 붙여넣기</button>
+          </div>
 
-          <div class="controls">
-            <div class="control">
-              <span class="control-label">형식</span>
-              <div class="segmented" id="type-seg">
-                <button type="button" class="seg active" data-type="video">
-                  <span class="seg-emoji">🎬</span> 영상 · MP4
-                </button>
-                <button type="button" class="seg" data-type="audio">
-                  <span class="seg-emoji">🎵</span> 음원 · MP3
-                </button>
+          <div class="pane finding"><p>영상을 찾는 중…</p></div>
+
+          <div class="meta">
+            <h2 id="title"></h2>
+            <p id="uploader"></p>
+          </div>
+          <span id="duration" class="duration"></span>
+
+          <div class="job">
+            <div class="job-row">
+              <div class="job-text">
+                <p id="job-stage" class="job-stage"></p>
+                <p id="job-note" class="job-note"></p>
               </div>
-            </div>
-
-            <div class="control" id="quality-group">
-              <span class="control-label">화질</span>
-              <div class="select-wrap">
-                <select id="quality">
-                  <option value="best">최고 화질 (최대 4K)</option>
-                  <option value="1080">1080p</option>
-                  <option value="720" selected>720p</option>
-                  <option value="480">480p</option>
-                  <option value="360">360p</option>
-                </select>
-                <svg class="select-chevron" viewBox="0 0 24 24" fill="none" aria-hidden="true">
-                  <path d="M6 9l6 6 6-6" stroke="currentColor" stroke-width="1.8"
-                    stroke-linecap="round" stroke-linejoin="round"/>
-                </svg>
-              </div>
+              <span id="job-percent" class="job-percent"></span>
+              <button id="job-action" type="button" class="screen-btn">취소</button>
             </div>
           </div>
 
-          <button id="download-btn" class="btn btn-primary">
-            <svg class="btn-icon" viewBox="0 0 24 24" fill="none" aria-hidden="true">
-              <path d="M12 3v12m0 0l-4-4m4 4l4-4M5 21h14"
-                stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
-            </svg>
+          <!-- 처음 준비·업데이트·종료됨: 화면 전체를 덮는다 -->
+          <div id="status" class="pane status hidden" role="status">
+            <p id="status-text" class="status-text"></p>
+            <p id="status-hint"></p>
+            <button id="status-action" type="button" class="screen-btn hidden"></button>
+          </div>
+
+          <div id="track" class="track" aria-hidden="true"><div id="track-fill"></div></div>
+        </section>
+
+        <!-- 3. 고르고 받기 -->
+        <form id="options" class="options">
+          <fieldset>
+            <legend>형식</legend>
+            <div class="choices two">
+              <label><input type="radio" name="type" value="video" checked /><span>영상 <small>MP4</small></span></label>
+              <label><input type="radio" name="type" value="audio" /><span>음원 <small>MP3</small></span></label>
+            </div>
+          </fieldset>
+          <fieldset id="quality-group">
+            <legend>화질</legend>
+            <div class="choices three">
+              <label class="wide"><input type="radio" name="quality" value="best" /><span>최고 화질 <small id="best-res">최대 4K</small></span></label>
+              <label><input type="radio" name="quality" value="1080" /><span>1080p</span></label>
+              <label><input type="radio" name="quality" value="720" checked /><span>720p</span></label>
+              <label><input type="radio" name="quality" value="480" /><span>480p</span></label>
+              <label><input type="radio" name="quality" value="360" /><span>360p</span></label>
+            </div>
+          </fieldset>
+          <button id="download-btn" type="submit" class="download" disabled>
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v12m0 0l-4.5-4.5M12 15l4.5-4.5M5 21h14"/></svg>
             <span id="download-label">다운로드</span>
           </button>
-        </div>
-      </section>
-
-      <section id="progress" class="panel progress hidden">
-        <div class="progress-head">
-          <span id="stage" class="progress-stage">준비 중</span>
-          <span id="percent" class="progress-percent">0%</span>
-        </div>
-        <div class="bar"><div id="bar-fill" class="bar-fill"></div></div>
-        <div class="progress-foot">
-          <p id="progress-note" class="progress-note"></p>
-          <button id="progress-action" type="button" class="status-action">취소</button>
-        </div>
-      </section>
-
-      <footer class="foot">
-        <p class="disclaimer">
-          저작권이 있는 콘텐츠는 정당한 권리 범위 내에서만 이용하세요.<br />
-          개인적·합법적 용도 전용입니다.
-        </p>
-      </footer>
+        </form>
+      </div>
     </main>
+
+    <footer>
+      저작권이 있는 콘텐츠는 정당한 권리 범위 내에서만 이용하세요.<br />
+      개인적·합법적 용도 전용입니다.
+    </footer>
 
     <script src="/app.js"></script>
   </body>

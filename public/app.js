@@ -5,33 +5,17 @@ const urlInput = $("url");
 const fetchBtn = $("fetch-btn");
 const inputError = $("input-error");
 
-const preview = $("preview");
+const screenEl = $("screen"); // data-state: empty | finding | ready | job
 const thumb = $("thumb");
-const titleEl = $("title");
-const uploaderEl = $("uploader");
-const durationEl = $("duration");
-const typeSeg = $("type-seg");
+const options = $("options"); // 형식·화질·다운로드
 const qualityGroup = $("quality-group");
-const qualitySelect = $("quality");
 const downloadBtn = $("download-btn");
 const downloadLabel = $("download-label"); // 아이콘은 두고 글자만 바꾼다
+const jobAction = $("job-action"); // 진행 중엔 '취소', 끝나면 '다시 저장'
 
-const progress = $("progress");
-const stageEl = $("stage");
-const percentEl = $("percent");
-const barFill = $("bar-fill");
-const progressNote = $("progress-note");
-const progressAction = $("progress-action"); // 진행 중엔 '취소', 끝나면 '다시 저장'
-
-const statusEl = $("status");
-const statusText = $("status-text");
-const statusHint = $("status-hint");
-const statusBar = $("status-bar");
-const statusBarFill = $("status-bar-fill");
-const statusAction = $("status-action");
-
-let currentUrl = "";
-let selectedType = "video";
+let currentUrl = ""; // 화면에 떠 있는 영상
+let maxRes = 0; // 그 영상의 최고 화질 (0 = 모름)
+let jobRunning = false;
 
 // 서버에 JSON 으로 요청. 앱이 꺼져 있으면 알아들을 수 있는 말로 알려 준다
 async function post(path, body) {
@@ -50,32 +34,31 @@ async function post(path, body) {
   return data;
 }
 
-// 상태 배너
-// type: "loading" | "error" | "warn" | ""
+// 스크린 맨 아래 막대: 0~1 = 진행률, "busy" = 얼마나 걸릴지 모름, null = 숨김
+function setTrack(value) {
+  $("track").classList.toggle("on", value !== null);
+  $("track").classList.toggle("busy", value === "busy");
+  $("track-fill").style.width = typeof value === "number" ? value * 100 + "%" : "";
+}
+
+// 상태 알림. 쓸 수 없는 상태(loading·error)는 스크린 전체에, 나머지는 위쪽 한 줄로.
 // opts: { hint, percent(0~1), action: { label, onClick } }
 function setStatus(type, text, opts = {}) {
-  if (!text) {
-    statusEl.classList.add("hidden");
-    return;
+  const blocking = type === "loading" || type === "error";
+  const wasBlocking = !$("status").classList.contains("hidden");
+  for (const [name, on] of [["status", blocking], ["notice", !blocking && !!text]]) {
+    $(name).classList.toggle("hidden", !on);
+    if (!on) continue;
+    // 같은 글을 다시 쓰지 않아야 화면 읽기 프로그램이 되풀이해 읽지 않는다
+    if ($(name + "-text").textContent !== text) $(name + "-text").textContent = text;
+    if ($(name + "-hint").textContent !== (opts.hint || "")) $(name + "-hint").textContent = opts.hint || "";
+    const btn = $(name + "-action");
+    btn.classList.toggle("hidden", !opts.action);
+    btn.textContent = opts.action?.label || "";
+    btn.onclick = opts.action?.onClick || null;
   }
-  statusEl.className = "status" + (type ? " " + type : "");
-  statusText.textContent = text;
-
-  statusHint.textContent = opts.hint || "";
-  statusHint.classList.toggle("hidden", !opts.hint);
-
-  const hasPct = typeof opts.percent === "number";
-  statusBar.classList.toggle("hidden", !hasPct);
-  if (hasPct) statusBarFill.style.width = Math.round(opts.percent * 100) + "%";
-
-  if (opts.action) {
-    statusAction.textContent = opts.action.label;
-    statusAction.onclick = opts.action.onClick;
-    statusAction.classList.remove("hidden");
-  } else {
-    statusAction.onclick = null;
-    statusAction.classList.add("hidden");
-  }
+  if (blocking) setTrack(type === "error" ? null : (opts.percent ?? "busy"));
+  else if (wasBlocking) setTrack(jobRunning ? 0 : fetching ? "busy" : null);
 }
 
 // 준비 상태 폴링 (최초 실행 시 yt-dlp/ffmpeg/deno 자동 설치 대기)
@@ -86,6 +69,7 @@ function setReady(isReady) {
   urlInput.disabled = !isReady;
   // 준비되면 바로 붙여넣을 수 있게
   if (isReady && wasDisabled && document.activeElement === document.body) urlInput.focus();
+  refreshOptions();
 }
 
 let appReady = false;
@@ -239,16 +223,10 @@ document.addEventListener("visibilitychange", () => {
   if (document.visibilityState === "visible") ping();
 });
 
-setReady(false);
-pollHealth();
-ping();
-
 function showError(msg) {
   inputError.textContent = msg;
-  inputError.classList.remove("hidden");
 }
 function clearError() {
-  inputError.classList.add("hidden");
   inputError.textContent = "";
 }
 
@@ -278,6 +256,8 @@ function remember(key, value) {
 }
 
 // 1) 정보 불러오기
+let queued = false; // 받는 중에 다음 링크를 넣어 두면, 끝난 뒤 이어서 불러온다
+
 urlForm.addEventListener("submit", async (e) => {
   e.preventDefault();
   if (fetchBtn.disabled) return;
@@ -292,89 +272,112 @@ urlForm.addEventListener("submit", async (e) => {
     url = "https://" + url;
     urlInput.value = url;
   }
+  if (jobRunning) {
+    queued = true;
+    fetchBtn.textContent = "다음에 불러올게요";
+    return;
+  }
 
   fetching = true;
-  fetchBtn.disabled = true;
+  currentUrl = "";
+  screenEl.dataset.state = "finding";
+  setTrack("busy");
   fetchBtn.textContent = "불러오는 중…";
-  preview.classList.add("hidden");
-  if (!jobRunning) progress.classList.add("hidden"); // 받는 중이면 진행률은 계속 보여 준다
+  setReady(appReady);
 
   try {
     const data = await post("/api/info", { url });
     currentUrl = url;
+    maxRes = data.maxRes || 0;
+    thumb.classList.remove("loaded");
     if (data.thumbnail) thumb.src = data.thumbnail;
     else thumb.removeAttribute("src"); // 빈 src 는 페이지 주소를 다시 요청함
-    thumb.style.visibility = data.thumbnail ? "visible" : "hidden";
-    titleEl.textContent = data.title || "제목 없음";
-    uploaderEl.textContent = data.uploader || "";
-    durationEl.textContent = fmtDuration(data.duration);
-    durationEl.classList.toggle("hidden", !data.duration);
-    showQualities(data.maxRes);
-    preview.classList.remove("hidden");
+    $("title").textContent = data.title || "제목 없음";
+    $("uploader").textContent = data.uploader || "";
+    $("duration").textContent = fmtDuration(data.duration);
+    screenEl.dataset.state = "ready";
   } catch (err) {
     showError(err.message);
+    screenEl.dataset.state = "empty";
   } finally {
     fetching = false;
-    fetchBtn.disabled = !appReady; // 그사이 앱이 준비 상태가 아니게 됐으면 그대로 막아 둠
+    if (appReady) setTrack(null);
     fetchBtn.textContent = "불러오기";
+    setReady(appReady); // 그사이 앱이 준비 상태가 아니게 됐으면 그대로 막아 둠
   }
 });
+thumb.addEventListener("load", () => thumb.classList.add("loaded"));
 
 // 링크를 붙여넣으면 바로 불러온다 ('불러오기'를 누르지 않아도 됨)
-urlInput.addEventListener("paste", () => {
-  setTimeout(() => {
-    if (/^(https?:\/\/\S+|([\w-]+\.)+[a-z]{2,}\/\S+)$/i.test(urlInput.value.trim()))
-      urlForm.requestSubmit();
-  });
+const LINK = /^(https?:\/\/\S+|([\w-]+\.)+[a-z]{2,}\/\S+)$/i;
+function loadLink(text) {
+  urlInput.value = text.trim();
+  urlForm.requestSubmit();
+}
+// 입력칸을 누르지 않고 화면 아무 데서나 붙여넣어도 된다
+document.addEventListener("paste", (e) => {
+  const text = (e.clipboardData?.getData("text") || "").trim();
+  if (!LINK.test(text) || urlInput.disabled) return;
+  e.preventDefault();
+  loadLink(text);
+});
+$("paste-btn").addEventListener("click", async () => {
+  clearError();
+  let text = "";
+  try {
+    text = (await navigator.clipboard.readText()).trim();
+  } catch {
+    /* 브라우저가 허용하지 않음 → 직접 붙여넣도록 안내 */
+  }
+  if (LINK.test(text)) return loadLink(text);
+  urlInput.focus();
+  const key = /Mac/.test(navigator.platform) ? "⌘V" : "Ctrl+V";
+  showError(text ? "복사한 내용이 링크가 아니에요. 유튜브에서 링크를 복사해 주세요." : `${key} 를 눌러 링크를 붙여넣어 주세요.`);
 });
 
-// 이 영상에 있는 화질만 보여 준다 (예: 1080p 까지면 "최고 화질 (1080p)")
-function showQualities(maxRes) {
-  const name = maxRes >= 2160 ? "4K" : maxRes + "p";
-  for (const o of qualitySelect.options) {
-    if (o.value === "best") o.textContent = maxRes ? `최고 화질 (${name})` : "최고 화질 (최대 4K)";
-    else o.hidden = o.disabled = !!maxRes && +o.value > maxRes;
-  }
-  qualitySelect.value = recall("quality") || "720";
-  if (!qualitySelect.value || qualitySelect.selectedOptions[0].disabled) qualitySelect.value = "best";
-}
-qualitySelect.addEventListener("change", () => remember("quality", qualitySelect.value));
+// 2) 형식·화질 선택
+const picked = (name) => options.elements[name].value;
+const wantedQuality = () => recall("quality") || "720";
 
-// 2) 형식 선택 (영상/음원)
-function selectType(type) {
-  selectedType = type;
-  for (const b of typeSeg.children) {
-    const on = b.dataset.type === type;
-    b.classList.toggle("active", on);
-    b.setAttribute("aria-pressed", String(on));
+// 고를 수 있는 것만 켠다. 없는 화질은 자리를 지킨 채 흐려진다 (버튼 위치가 바뀌지 않게)
+function refreshOptions() {
+  const loaded = !!currentUrl && screenEl.dataset.state !== "finding";
+  const limit = loaded ? maxRes : 0;
+  for (const r of options.elements.quality)
+    r.disabled = jobRunning || (r.value !== "best" && !!limit && +r.value > limit);
+  for (const r of options.elements.type) r.disabled = jobRunning;
+  if (!jobRunning) {
+    const want = [...options.elements.quality].find((r) => r.value === wantedQuality());
+    (want && !want.disabled ? want : options.elements.quality[0]).checked = true;
   }
-  // 음원이면 화질 선택 숨김
-  qualityGroup.classList.toggle("hidden", type === "audio");
+  $("best-res").textContent = !limit ? "최대 4K" : limit >= 2160 ? "4K" : limit + "p";
+  qualityGroup.classList.toggle("hidden", picked("type") === "audio"); // 음원은 화질이 없음
+  downloadBtn.disabled = jobRunning || !loaded || !appReady;
 }
-typeSeg.addEventListener("click", (e) => {
-  const btn = e.target.closest(".seg");
-  if (!btn) return;
-  selectType(btn.dataset.type);
-  remember("type", selectedType);
+options.addEventListener("change", (e) => {
+  remember(e.target.name, e.target.value);
+  refreshOptions();
 });
-selectType(recall("type") === "audio" ? "audio" : "video");
+if (recall("type") === "audio") options.elements.type.value = "audio";
+refreshOptions();
 
 // 3) 다운로드
-let jobRunning = false;
-
-downloadBtn.addEventListener("click", async () => {
+options.addEventListener("submit", async (e) => {
+  e.preventDefault();
+  if (downloadBtn.disabled) return;
   clearError();
   jobRunning = true;
-  downloadBtn.disabled = true;
   downloadLabel.textContent = "받는 중…";
+  refreshOptions();
   try {
     const { jobId } = await post("/api/jobs", {
       url: currentUrl,
-      type: selectedType,
-      quality: qualitySelect.value,
+      type: picked("type"),
+      quality: picked("quality"),
     });
     trackJob(jobId);
   } catch (err) {
+    screenEl.dataset.state = "ready";
     showError(err.message);
     endJob();
   }
@@ -382,8 +385,13 @@ downloadBtn.addEventListener("click", async () => {
 
 function endJob() {
   jobRunning = false;
-  downloadBtn.disabled = false;
   downloadLabel.textContent = "다운로드";
+  refreshOptions();
+  if (queued) {
+    queued = false;
+    fetchBtn.textContent = "불러오기";
+    urlForm.requestSubmit();
+  }
 }
 
 // 받은 파일 저장 — 페이지를 이동하지 않으므로 혹시 실패해도 화면이 사라지지 않는다
@@ -404,26 +412,25 @@ function fmtEta(sec) {
 }
 
 function setProgress(stage, percent, note) {
-  const p = Math.round(percent) + "%";
-  stageEl.textContent = stage;
-  percentEl.textContent = p;
-  barFill.style.width = p;
-  progressNote.textContent = note;
+  $("job-stage").textContent = stage;
+  $("job-note").textContent = note;
+  $("job-percent").textContent = percent === null ? "" : Math.round(percent) + "%";
+  if (appReady) setTrack(percent === null ? 1 : percent / 100);
 }
 function setAction(label, onClick) {
-  progressAction.textContent = label;
-  progressAction.disabled = false;
-  progressAction.onclick = onClick;
+  jobAction.textContent = label;
+  jobAction.disabled = false;
+  jobAction.onclick = onClick;
 }
 
 // 4) 진행률 추적 (SSE)
 function trackJob(jobId) {
-  progress.classList.remove("hidden");
+  screenEl.dataset.state = "job";
   setProgress("준비 중", 0, "");
   setAction("취소", async () => {
-    progressAction.disabled = true;
+    jobAction.disabled = true;
     // 결과는 진행률 스트림으로 온다. 연결이 안 되면 다시 누를 수 있게
-    await post(`/api/jobs/${jobId}/cancel`).catch(() => (progressAction.disabled = false));
+    await post(`/api/jobs/${jobId}/cancel`).catch(() => (jobAction.disabled = false));
   });
 
   const es = new EventSource(`/api/jobs/${jobId}/events`);
@@ -432,7 +439,8 @@ function trackJob(jobId) {
   const stop = (error) => {
     clearTimeout(lostTimer);
     es.close();
-    progress.classList.add("hidden");
+    screenEl.dataset.state = "ready";
+    if (appReady) setTrack(null);
     if (error) showError(error);
     endJob();
   };
@@ -447,7 +455,7 @@ function trackJob(jobId) {
 
     es.close();
     const file = `/api/jobs/${jobId}/file`;
-    setProgress("완료 — 저장을 시작합니다", 100, s.note || (s.fileName ? "파일: " + s.fileName : ""));
+    setProgress("다운로드 폴더에 저장했어요", null, s.note || s.fileName || "");
     setAction("다시 저장", async () => {
       clearError();
       const r = await fetch(file, { method: "HEAD" }).catch(() => null);
@@ -478,3 +486,8 @@ themeBtn.addEventListener("click", () => {
   themeBtn.setAttribute("aria-pressed", String(dark));
   remember("theme", dark ? "dark" : "light");
 });
+
+// 시작
+setReady(false);
+pollHealth();
+ping();
