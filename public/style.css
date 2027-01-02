@@ -1,44 +1,54 @@
 /* youdown 앱 화면
-   흰 바탕 위에 검은 '스크린' 하나, 옆에 조작판. 빨강은 로고·다운로드·진행률에만 쓴다.
+   흰 바탕 위에 짙은 '스크린' 하나, 옆에 조작판. FAITHS 홈과 같은 느낌으로,
+   위쪽은 그라데이션 배너, 누르는 버튼은 남색, 고른 항목과 진행률은 분홍.
    색과 글꼴은 다운로드 페이지(site/index.html)와 같은 체계. */
 :root {
   color-scheme: light;
   --bg: #ffffff;
-  --fill: #f2f4f6;
-  --fill-hover: #e9ecef;
-  --text: #191f28;
-  --text-2: #4e5968;
-  --text-3: #6b7684; /* 작은 글씨도 읽기 쉬운 대비 */
-  --ink: #191f28; /* 고른 항목 */
+  --fill: #f5f6f9;
+  --fill-hover: #e8ebf1;
+  --choice: rgb(255 255 255 / 78%); /* 조작판 위의 고르는 칸 */
+  --choice-hover: #ffffff;
+  --text: #16181d;
+  --text-2: #4c5260;
+  --text-3: #6f7480; /* 작은 글씨도 읽기 쉬운 대비 */
+  --ink: #1f3b68; /* 누르는 버튼 */
+  --ink-hover: #2b4d84;
   --on-ink: #ffffff;
-  --accent: #e03131;
-  --accent-hover: #c92a2a;
-  --accent-text: #c92a2a;
-  --screen: #14161a; /* 스크린은 라이트·다크 모두 어둡다 */
-  --screen-edge: transparent;
+  --point: #fc4f8c; /* 고른 항목·진행률 */
+  --accent: #1f3b68;
+  --accent-text: #c92a4f;
+  --screen: #1c2a47; /* 스크린은 라이트·다크 모두 어둡다 */
+  --banner: linear-gradient(100deg, #5b7fc4 0%, #a667ae 48%, #f5508c 100%);
+  --panel: linear-gradient(100deg, #e9f4fe 0%, #eff1fe 48%, #f7eefd 100%);
 }
 :root[data-theme="dark"] {
   color-scheme: dark;
-  --bg: #111318;
-  --fill: #1f232b;
-  --fill-hover: #2a2f39;
-  --text: #f2f4f6;
-  --text-2: #b0b8c1;
-  --text-3: #8f99a6;
-  --ink: #f2f4f6;
-  --on-ink: #191f28;
-  --accent-text: #ff8787;
-  --screen: #07080a;
-  --screen-edge: #262a33;
+  --bg: #12141a;
+  --fill: #1e222c;
+  --fill-hover: #2a2f3c;
+  --choice: rgb(255 255 255 / 7%);
+  --choice-hover: rgb(255 255 255 / 12%);
+  --text: #eceef3;
+  --text-2: #b4b9c6;
+  --text-3: #8f95a3;
+  --ink: #b9cdf2;
+  --ink-hover: #cfdcf6;
+  --on-ink: #16203a;
+  --accent: #b9cdf2;
+  --accent-text: #ff8da0;
+  --screen: #182238;
+  --banner: linear-gradient(100deg, #3f5c96 0%, #804d88 48%, #c13e6e 100%);
+  --panel: linear-gradient(100deg, #1a2431 0%, #1f2133 48%, #291f32 100%);
 }
 
 * { box-sizing: border-box; }
 html { -webkit-text-size-adjust: 100%; }
 body {
-  --side: 296px; /* 조작판 너비 */
-  --gap: 28px;
+  --side: 316px; /* 조작판 너비 */
+  --gap: 20px;
   /* 화면이 낮으면 스크린을 줄여 스크롤 없이 한눈에 들어오게 */
-  --wide: clamp(780px, calc((100dvh - 350px) * 16 / 9 + var(--side) + var(--gap)), 1120px);
+  --wide: clamp(780px, calc((100dvh - 364px) * 16 / 9 + var(--side) + var(--gap)), 1120px);
   margin: 0;
   min-height: 100vh;
   min-height: 100dvh;
@@ -65,14 +75,18 @@ button:disabled { cursor: default; }
 .top, main, footer { width: 100%; max-width: calc(var(--wide) + 48px); margin: 0 auto; padding: 0 24px; }
 
 /* ---------- 위쪽 막대 ---------- */
-.top { display: flex; align-items: center; justify-content: space-between; height: 72px; }
+.top {
+  display: flex; align-items: center; justify-content: space-between; height: 60px;
+  width: calc(100% - 48px); max-width: var(--wide); margin: 14px auto 12px; padding: 0 11px 0 16px;
+  border-radius: 16px; background: var(--banner); color: #fff;
+}
 .brand { display: flex; align-items: center; gap: 10px; font-size: 17px; font-weight: 700; letter-spacing: -0.02em; }
 .brand img { width: 28px; height: 28px; display: block; }
 .theme-btn {
-  display: grid; place-items: center; width: 40px; height: 40px; margin-right: -10px;
-  border-radius: 50%; background: none; color: var(--text-2);
+  display: grid; place-items: center; width: 38px; height: 38px;
+  border-radius: 50%; background: rgb(255 255 255 / 20%); color: #fff;
 }
-.theme-btn:hover { background: var(--fill); color: var(--text); }
+.theme-btn:hover { background: rgb(255 255 255 / 32%); }
 .theme-btn svg { width: 19px; height: 19px; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
 .theme-btn .sun, :root[data-theme="dark"] .theme-btn .moon { display: none; }
 :root[data-theme="dark"] .theme-btn .sun { display: block; }
@@ -86,7 +100,7 @@ main { align-self: center; padding-top: 8px; padding-bottom: 8px; }
   border-radius: 14px; background: var(--fill); font-size: 14px; font-weight: 600;
 }
 .dim { color: var(--text-3); font-weight: 400; }
-.small-btn { flex: none; height: 34px; padding: 0 14px; border-radius: 9px; background: var(--ink); color: var(--on-ink); font-size: 13.5px; font-weight: 650; }
+.small-btn { flex: none; height: 34px; padding: 0 14px; border-radius: 999px; background: var(--ink); color: var(--on-ink); font-size: 13.5px; font-weight: 650; }
 
 /* ---------- 링크 칸 ---------- */
 .link-bar {
@@ -98,11 +112,11 @@ main { align-self: center; padding-top: 8px; padding-bottom: 8px; }
 #url { flex: 1; min-width: 0; height: 100%; padding: 0; border: 0; background: none; outline: none; font-size: 17px; text-overflow: ellipsis; }
 #url::placeholder { color: var(--text-3); opacity: 1; }
 #fetch-btn {
-  flex: none; height: 48px; padding: 0 22px; margin-left: 12px; border-radius: 12px;
+  flex: none; height: 48px; padding: 0 22px; margin-left: 12px; border-radius: 13px;
   background: var(--ink); color: var(--on-ink); font-weight: 650; white-space: nowrap;
-  transition: opacity 0.15s;
+  transition: background 0.15s, opacity 0.15s;
 }
-#fetch-btn:hover:not(:disabled) { opacity: 0.86; }
+#fetch-btn:hover:not(:disabled) { background: var(--ink-hover); }
 #fetch-btn:disabled { opacity: 0.35; }
 /* 오류가 떠도 아래가 밀리지 않게 자리를 늘 비워 둔다 */
 .error { min-height: 28px; padding: 5px 4px 0 22px; font-size: 14px; line-height: 22px; font-weight: 500; color: var(--accent-text); }
@@ -112,7 +126,7 @@ main { align-self: center; padding-top: 8px; padding-bottom: 8px; }
 
 .screen {
   position: relative; aspect-ratio: 16 / 9; overflow: hidden; border-radius: 20px;
-  background: var(--screen); color: #fff; box-shadow: 0 0 0 1px var(--screen-edge);
+  background: var(--screen); color: #fff;
 }
 .screen :focus-visible { outline-color: #fff; }
 .screen > * { position: absolute; }
@@ -134,7 +148,7 @@ main { align-self: center; padding-top: 8px; padding-bottom: 8px; }
   background: rgb(255 255 255 / 14%); color: #fff; font-weight: 650; white-space: nowrap;
   transition: background 0.15s;
 }
-.paste-btn { height: 48px; margin-top: 16px; padding: 0 20px; border-radius: 12px; background: #fff; color: #191f28; }
+.paste-btn { height: 48px; margin-top: 16px; padding: 0 20px; border-radius: 12px; background: #fff; color: #1f3b68; }
 .paste-btn:hover { background: #e4e7eb; }
 .screen-btn { flex: none; height: 40px; padding: 0 16px; border-radius: 10px; font-size: 14.5px; }
 .screen-btn:hover:not(:disabled) { background: rgb(255 255 255 / 24%); }
@@ -175,7 +189,7 @@ main { align-self: center; padding-top: 8px; padding-bottom: 8px; }
 /* 스크린 맨 아래의 빨간 재생 막대 = 진행률 */
 .track { inset: auto 0 0; height: 6px; background: rgb(255 255 255 / 18%); opacity: 0; transition: opacity 0.2s; }
 .track.on { opacity: 1; }
-#track-fill { width: 0; height: 100%; background: #ff3b3b; transition: width 0.35s ease; }
+#track-fill { width: 0; height: 100%; background: var(--point); transition: width 0.35s ease; }
 .track.busy #track-fill { width: 30%; transition: none; animation: slide 1.3s ease-in-out infinite; }
 @keyframes slide { from { transform: translateX(-100%); } to { transform: translateX(340%); } }
 
@@ -183,7 +197,7 @@ main { align-self: center; padding-top: 8px; padding-bottom: 8px; }
 .status .screen-btn { margin-top: 14px; }
 
 /* ---------- 조작판 ---------- */
-.options { display: flex; flex-direction: column; gap: 22px; }
+.options { display: flex; flex-direction: column; gap: 18px; padding: 18px 16px 16px; border-radius: 22px; background: var(--panel); }
 legend { padding: 0; margin-bottom: 9px; font-size: 14px; font-weight: 650; color: var(--text-2); }
 .choices { display: grid; gap: 8px; }
 .two { grid-template-columns: 1fr 1fr; }
@@ -193,27 +207,27 @@ legend { padding: 0; margin-bottom: 9px; font-size: 14px; font-weight: 650; colo
 .choices input { position: absolute; inset: 0; margin: 0; width: 100%; height: 100%; opacity: 0; cursor: pointer; }
 .choices span {
   display: flex; align-items: center; justify-content: center; gap: 5px; height: 48px; border-radius: 12px;
-  background: var(--fill); font-weight: 600; white-space: nowrap; font-variant-numeric: tabular-nums;
+  background: var(--choice); font-weight: 600; white-space: nowrap; font-variant-numeric: tabular-nums;
   transition: background 0.15s, color 0.15s;
 }
 .two span { height: 56px; font-size: 16px; }
 .choices small { font-size: 0.84em; font-weight: 500; color: var(--text-3); }
-.choices input:hover + span { background: var(--fill-hover); }
-.choices input:checked + span { background: var(--ink); color: var(--on-ink); }
-.choices input:checked + span small { color: inherit; opacity: 0.7; }
+.choices input:hover + span { background: var(--choice-hover); }
+.choices input:checked + span { background: var(--point); color: #fff; }
+.choices input:checked + span small { color: inherit; opacity: 0.85; }
 .choices input:focus-visible + span { outline: 2px solid var(--accent); outline-offset: 2px; }
 .choices input:disabled { cursor: default; }
-.choices input:disabled:not(:checked) + span { opacity: 0.38; background: var(--fill); }
+.choices input:disabled:not(:checked) + span { opacity: 0.45; background: var(--choice); }
 
 .download {
   display: flex; align-items: center; justify-content: center; gap: 9px; height: 60px; margin-top: auto;
-  border-radius: 16px; background: var(--accent); color: #fff; font-size: 17.5px; font-weight: 700; letter-spacing: -0.02em;
+  border-radius: 16px; background: var(--ink); color: var(--on-ink); font-size: 17.5px; font-weight: 650; letter-spacing: -0.02em;
   transition: background 0.15s, transform 0.1s;
 }
 .download svg { width: 21px; height: 21px; fill: none; stroke: currentColor; stroke-width: 2.2; stroke-linecap: round; stroke-linejoin: round; }
-.download:hover:not(:disabled) { background: var(--accent-hover); }
+.download:hover:not(:disabled) { background: var(--ink-hover); }
 .download:active:not(:disabled) { transform: scale(0.985); }
-.download:disabled { background: var(--fill); color: var(--text-3); }
+.download:disabled { background: var(--choice); color: var(--text-3); }
 
 footer { padding-top: 20px; padding-bottom: 28px; text-align: center; font-size: 12.5px; line-height: 1.7; color: var(--text-3); }
 
@@ -225,8 +239,8 @@ footer { padding-top: 20px; padding-bottom: 28px; text-align: center; font-size:
   .download { margin-top: 2px; }
 }
 @media (max-width: 520px) {
-  .top { height: 60px; }
-  .top, main, footer { padding-left: 16px; padding-right: 16px; }
+  .top { width: calc(100% - 32px); }
+  main, footer { padding-left: 16px; padding-right: 16px; }
   .link-bar { height: 58px; padding-left: 16px; }
   #url { font-size: 16px; }
   #fetch-btn { height: 42px; padding: 0 15px; }
