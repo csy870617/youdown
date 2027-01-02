@@ -20,23 +20,25 @@
       integrity="sha384-uR1wgObmx89ZQ4VVXHdzjbDJZ1PvBK01K+E3GebmaBKdZ87qRJvBWPoPbzWeEd5T" />
     <style>
       /* 앱 화면(public/style.css)과 같은 체계: 왼쪽에서 고르고, 오른쪽 검은 '스크린'에서 본다.
-         빨강은 로고·재생 표시·진행 막대에만 쓴다. */
+         색과 배너는 FAITHS 홈과 같은 체계이고, 분홍은 재생 표시·진행 막대에만 쓴다. */
       :root {
         color-scheme: light;
-        --bg: #ffffff; --fill: #f2f4f6; --fill-hover: #e9ecef; --line: #e6e9ed;
-        --text: #191f28; --text-2: #4e5968; --text-3: #6b7684;
-        --ink: #191f28; --on-ink: #ffffff;
-        --accent: #e03131;
-        --screen: #14161a; --screen-edge: transparent; /* 스크린은 라이트·다크 모두 어둡다 */
+        --bg: #ffffff; --fill: #f5f6f9; --fill-hover: #e8ebf1; --line: #eceff4;
+        --text: #16181d; --text-2: #4c5260; --text-3: #6f7480;
+        --ink: #1f3b68; --on-ink: #ffffff;
+        --accent: #fc4f8c;
+        --screen: #1c2a47; --screen-edge: transparent; /* 스크린은 라이트·다크 모두 어둡다 */
+        --banner: linear-gradient(100deg, #5b7fc4 0%, #a667ae 48%, #f5508c 100%); --panel-bg: linear-gradient(100deg, #e9f4fe 0%, #eff1fe 48%, #f7eefd 100%); --point: #fc4f8c; --blocks: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='-12 -12 144 144'%3E%3Cdefs%3E%3ClinearGradient id='a' x1='0' y1='0' x2='.7' y2='1'%3E%3Cstop stop-color='%23BFEBFA'/%3E%3Cstop offset='1' stop-color='%237CC6E6'/%3E%3C/linearGradient%3E%3ClinearGradient id='b' x1='0' y1='0' x2='.7' y2='1'%3E%3Cstop stop-color='%236C9BFF'/%3E%3Cstop offset='1' stop-color='%232F5BE0'/%3E%3C/linearGradient%3E%3ClinearGradient id='c' x1='0' y1='0' x2='.7' y2='1'%3E%3Cstop stop-color='%23FFFFFF'/%3E%3Cstop offset='1' stop-color='%23E4E3F3'/%3E%3C/linearGradient%3E%3ClinearGradient id='d' x1='0' y1='0' x2='.7' y2='1'%3E%3Cstop stop-color='%23FFC9CC'/%3E%3Cstop offset='1' stop-color='%23F7959F'/%3E%3C/linearGradient%3E%3C/defs%3E%3Cg transform='rotate(-14 60 60)'%3E%3Crect x='7' y='7' width='50' height='50' rx='15' fill='url(%23a)'/%3E%3Cellipse cx='24' cy='18' rx='10' ry='3.5' fill='%23fff' opacity='.45'/%3E%3Crect x='63' y='7' width='50' height='50' rx='15' fill='url(%23b)'/%3E%3Cellipse cx='80' cy='18' rx='10' ry='3.5' fill='%23fff' opacity='.45'/%3E%3Crect x='7' y='63' width='50' height='50' rx='15' fill='url(%23c)'/%3E%3Cellipse cx='24' cy='74' rx='10' ry='3.5' fill='%23fff' opacity='.45'/%3E%3Crect x='63' y='63' width='50' height='50' rx='15' fill='url(%23d)'/%3E%3Cellipse cx='80' cy='74' rx='10' ry='3.5' fill='%23fff' opacity='.45'/%3E%3C/g%3E%3C/svg%3E");
         --mono: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
         --play: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='370 280 390 464'%3E%3Cpath d='M410 320 L720 512 L410 704 Z' fill='white' stroke='white' stroke-width='60' stroke-linejoin='round'/%3E%3C/svg%3E");
       }
       :root[data-theme="dark"] {
         color-scheme: dark;
-        --bg: #111318; --fill: #1f232b; --fill-hover: #2a2f39; --line: #262a33;
-        --text: #f2f4f6; --text-2: #b0b8c1; --text-3: #8f99a6;
-        --ink: #f2f4f6; --on-ink: #191f28;
-        --screen: #07080a; --screen-edge: #262a33;
+        --bg: #12141a; --fill: #1e222c; --fill-hover: #2a2f3c; --line: #262b37;
+        --text: #eceef3; --text-2: #b4b9c6; --text-3: #8f95a3;
+        --ink: #b9cdf2; --on-ink: #16203a;
+        --screen: #182238; --screen-edge: transparent;
+        --banner: linear-gradient(100deg, #3f5c96 0%, #804d88 48%, #c13e6e 100%); --panel-bg: linear-gradient(100deg, #1a2431 0%, #1f2133 48%, #291f32 100%);
       }
 
       * { box-sizing: border-box; }
@@ -70,8 +72,6 @@
       /* 첫 화면: 왼쪽 고르기, 오른쪽 스크린 */
       .start { display: grid; grid-template-columns: minmax(0, 400px) minmax(0, 1fr); gap: 56px; padding: 28px 0 72px; }
       .pick { display: flex; flex-direction: column; justify-content: center; }
-      h1 { font-size: 44px; line-height: 1.22; font-weight: 750; letter-spacing: -0.04em; }
-      .lead { margin-top: 16px; font-size: 17px; line-height: 1.65; color: var(--text-2); }
       .label { margin: 40px 0 10px; font-size: 14px; font-weight: 650; color: var(--text-2); }
       .choose { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
       .os-btn {
@@ -119,7 +119,7 @@
       .demo-row span { color: rgb(255 255 255 / 72%); font-size: 15px; }
       .demo-row strong { font-size: 52px; line-height: 1; font-weight: 750; letter-spacing: -0.04em; }
       .track { position: absolute; inset: auto 0 0; height: 6px; background: rgb(255 255 255 / 18%); }
-      .track::after { content: ""; display: block; width: 72%; height: 100%; background: #ff3b3b; transform-origin: left; animation: fill 1.1s cubic-bezier(.2, .7, .2, 1); }
+      .track::after { content: ""; display: block; width: 72%; height: 100%; background: var(--accent); transform-origin: left; animation: fill 1.1s cubic-bezier(.2, .7, .2, 1); }
       @keyframes fill { from { transform: scaleX(0); } }
 
       /* 고른 뒤: 사용 방법 */
@@ -164,9 +164,24 @@
       footer a { color: inherit; text-underline-offset: 3px; }
       footer a:hover { color: var(--text); }
 
+/* FAITHS 홈과 같은 그라데이션 배너 */
+      .f-banner {
+        position: relative; display: flex; flex-direction: column; justify-content: center; overflow: hidden;
+        width: 100%; min-height: 128px; padding: 22px 118px 22px 24px; border-radius: 16px; text-align: left; color: #fff;
+        background: var(--blocks) no-repeat right -22px bottom -44px / 166px, var(--banner);
+      }
+      .f-banner h1, .f-banner h2 { margin: 0; padding: 0; color: #fff; font-size: 26px; font-weight: 700; line-height: 1.25; letter-spacing: -0.025em; text-align: left; }
+      .f-banner p { margin: 7px 0 0; padding: 0; color: #fff; opacity: .95; font-size: 14px; font-weight: 300; line-height: 1.5; text-align: left; word-break: keep-all; }
+      .f-banner { min-height: 168px; }
+      .f-banner h1 { font-size: 30px; }
+      .f-banner .lead { margin-top: 10px; font-size: 15px; line-height: 1.55; color: #fff; }
+      .label { margin-top: 24px; }
+      .theme-btn { margin-right: 0; background: var(--fill); color: var(--ink); }
+      .os-btn, .launch-btn, .mobile button { border-radius: 18px; font-weight: 600; }
+      .copy, .win-dl { border-radius: 12px; font-weight: 600; }
+
       @media (max-width: 1040px) {
         .start, .faq { grid-template-columns: minmax(0, 340px) minmax(0, 1fr); gap: 36px; }
-        h1 { font-size: 37px; }
         .guide { padding: 32px; }
       }
       @media (max-width: 860px) {
@@ -182,8 +197,8 @@
         .nav, main, footer { padding-left: 16px; padding-right: 16px; }
         .nav { height: 60px; }
         .start { padding-top: 12px; }
-        h1 { font-size: 34px; }
-        .lead { font-size: 16px; }
+        .f-banner h1 { font-size: 27px; }
+        .f-banner .lead { font-size: 14px; }
         .screen { min-height: 280px; border-radius: 18px; }
         .demo { padding: 20px 20px 26px; }
         .demo-link { font-size: 14px; }
@@ -210,8 +225,10 @@
     <main>
       <div class="start">
         <div class="pick">
-          <h1><span class="nw">유튜브 영상,</span><br /><span class="nw">내 컴퓨터에 저장</span></h1>
-          <p class="lead">링크만 붙여넣으면 <span class="nw">영상(MP4)이나</span> <span class="nw">음원(MP3)으로</span> <span class="nw">받을 수 있어요.</span> 무료예요.</p>
+          <div class="f-banner">
+            <h1><span class="nw">유튜브 영상,</span><br /><span class="nw">내 컴퓨터에 저장</span></h1>
+            <p class="lead">링크만 붙여넣으면 <span class="nw">영상(MP4)이나</span> <span class="nw">음원(MP3)으로</span> <span class="nw">받을 수 있어요.</span> 무료예요.</p>
+          </div>
 
           <div id="desktop">
             <p id="choose-title" class="label">사용하는 컴퓨터를 골라 주세요</p>
@@ -397,7 +414,7 @@
       function showTheme() {
         const dark = document.documentElement.dataset.theme === "dark";
         themeBtn.setAttribute("aria-pressed", String(dark));
-        document.querySelector('meta[name="theme-color"]').content = dark ? "#111318" : "#ffffff";
+        document.querySelector('meta[name="theme-color"]').content = dark ? "#12141a" : "#ffffff";
       }
       themeBtn.addEventListener("click", () => {
         const dark = document.documentElement.dataset.theme !== "dark";
