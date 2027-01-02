@@ -276,7 +276,8 @@ app.post("/api/info", async (req, res) => {
   const onSpawn = (c) => (child = c);
 
   let r = await fetchInfo(url, onSpawn);
-  if (r.code !== 0 && !r.timedOut && !gone && maybeOutdated(r.err) && (await updateYtDlp()))
+  // (업데이트하는 사이 화면을 닫았으면 다시 조회하지 않는다)
+  if (r.code !== 0 && !r.timedOut && !gone && maybeOutdated(r.err) && (await updateYtDlp()) && !gone)
     r = await fetchInfo(url, onSpawn);
   if (gone) return;
   if (r.timedOut)
@@ -365,7 +366,8 @@ async function runJob(job) {
   }
   // 유튜브 변경 때문일 수 있으면 yt-dlp 를 최신으로 바꿔 한 번 더
   if (r.code !== 0 && job.status === "running" && maybeOutdated(r.err) && (await updateYtDlp()))
-    r = await downloadWithYtDlp(job, null);
+    // 업데이트하는 사이 취소했으면 새로 시작하지 않는다
+    if (job.status === "running") r = await downloadWithYtDlp(job, null);
   if (job.status !== "running") return;
   if (r.code === -1) throw new Error("yt-dlp 실행에 실패했습니다.");
   if (r.code !== 0) {
