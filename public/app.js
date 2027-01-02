@@ -174,7 +174,8 @@ async function pollHealth() {
     if (u.state !== "error") schedulePoll(Date.now() - PAGE_OPENED < 30_000 ? 2000 : 30_000);
   } catch {
     // 서버에 연결할 수 없음 (앱이 종료됨) → 다시 켜지면 자동으로 이어서 사용
-    if (appReady || appGone || updating) showGone();
+    // (준비하는 도중에 꺼졌을 때도 '받는 중…' 에 멈춰 있지 않게 알린다)
+    showGone();
     schedulePoll(updating ? 700 : 2000);
   }
 }
